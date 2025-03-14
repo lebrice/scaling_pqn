@@ -1,0 +1,8 @@
+defaults:
+  - baseline
+NUM_ENVS: 3072
+lr_scaler:
+  _target_: scaling_pqn.lr_scaling.linear
+  _partial_: True
+  base_lr: $LR
+  num_envs: $NUM_ENVS

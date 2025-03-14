@@ -1,0 +1,69 @@
+import dataclasses
+import os
+
+
+def get_gpus_per_task(tres_per_task: str) -> int:
+    """Returns the number of GPUS per task from the SLURM env variables.
+
+    >>> get_gpus_per_task('cpu=12,gres/gpu=1')
+    1
+    >>> get_gpus_per_task('cpu=48,gres/gpu=4')
+    4
+    >>> get_gpus_per_task('cpu=48,gres/gpu=h100=2')
+    2
+    >>> get_gpus_per_task('cpu=48')
+    0
+    >>> get_gpus_per_task('cpu=48,gres/gpu:h100=4')
+    """
+    # todo: figure out how many GPUS per task given the tres_per_task.
+    # Example: 'cpu=48,gres/gpu=4' --> 4
+    # Example: 'cpu=48,gres/gpu=h100:4' --> 4
+    for part in tres_per_task.split(","):
+        res_type, _, res_count = part.partition("=")
+        if res_type == "gres/gpu":
+            gpus_per_task = int(res_count.rpartition(":")[-1])
+
+            assert gpus_per_task > 0
+            return gpus_per_task
+    raise NotImplementedError(f"Unknown tres_per_task format: {tres_per_task}")
+
+
+@dataclasses.dataclass(frozen=True)
+class SlurmDistributedEnv:
+    """Distributed training context derived from SLURM Environment variables."""
+
+    job_id: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_JOB_ID"])
+    )
+    global_rank: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_PROCID"])
+    )
+    local_rank: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_LOCALID"])
+    )
+    num_tasks: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_NTASKS"])
+    )
+    num_nodes: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_JOB_NUM_NODES"])
+    )
+    ntasks_per_node: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_NTASKS_PER_NODE"])
+    )
+    cpus_per_task: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_CPUS_PER_TASK"])
+    )
+    gpus_per_task: int = dataclasses.field(
+        default_factory=lambda: get_gpus_per_task(os.environ["SLURM_TRES_PER_TASK"])
+        or int(os.environ["SLURM_GPUS_ON_NODE"])
+    )
+    node_index: int = dataclasses.field(
+        default_factory=lambda: int(os.environ["SLURM_NODEID"])
+    )
+    node_list: tuple[str, ...] = dataclasses.field(
+        default_factory=lambda: tuple(os.environ["SLURM_JOB_NODELIST"].split(","))
+    )
+
+    @property
+    def total_gpus(self) -> int:
+        return self.num_tasks * self.gpus_per_task
