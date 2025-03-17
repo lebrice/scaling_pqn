@@ -318,7 +318,6 @@ per_device = PartitionSpec("batch")
 replicated = PartitionSpec()
 
 
-@jit
 @p_shard_map(
     in_specs=(
         (
@@ -338,6 +337,7 @@ replicated = PartitionSpec()
     ),
     check_rep=False,  # get weird error with scan input / output sharding being different?
 )
+@jit
 def distributed_train_epoch(
     carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
     epoch: jax.Array,
