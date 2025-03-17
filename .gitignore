@@ -174,3 +174,4 @@ cython_debug/
 .pypirc
 scaling_pqn/.schemas
 outputs
+wandb

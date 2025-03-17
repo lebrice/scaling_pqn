@@ -3,7 +3,7 @@ This script uses BatchRenorm for more effective batch normalization in long trai
 
 ```
 JAX_TRACEBACK_FILTERING=off srun --pty --nodes=1 --ntasks-per-node=1 --gpus-per-task=4 --cpus-per-task=48 --mem=0 --partition=gpubase_bynode_b3 \
-    uv run python purejaxql/pqn_rnn_craftax_scaled.py +alg=pqn_rnn_craftax alg.TOTAL_TIMESTEPS=100 alg.TOTAL_TIMESTEPS_DECAY=100 NUM_SEEDS=4
+    uv run python train.py
 ```
 """
 
@@ -18,25 +18,21 @@ import os
 import sys
 import time
 import typing
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import (
     Any,
-    Callable,
+    Concatenate,
     Literal,
     NamedTuple,
-    Optional,
     ParamSpec,
-    Sequence,
-    Tuple,
     TypedDict,
     TypeVar,
-    Union,
 )
 
 import chex
 import flax.jax_utils
-import flax.linen as nn
 import flax.struct
 import hydra
 import jax
@@ -52,42 +48,44 @@ import optax
 import orbax.checkpoint as obc  # noqa
 import rich.logging
 import tqdm
-import wandb
 import yaml
 from craftax.craftax_env import make_craftax_env_from_name
 from flax.core.frozen_dict import FrozenDict
-from flax.linen.module import Module, compact, merge_param
-from flax.linen.normalization import _canonicalize_axes, _compute_stats, _normalize
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src.distributed import initialize as jax_distributed_initialize
-from jax.nn import initializers
+from jax.experimental.shard_map import AxisName, Specs, shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jax_tqdm import scan_tqdm
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 from safetensors.flax import load_file, save_file
 from typing_extensions import NotRequired
 from xtils.jitpp import Static, jit
 
+import wandb
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
     LogWrapper,
     OptimisticResetVecEnvWrapper,
 )
+from scaling_pqn.network import RNNQNetwork
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 
 if typing.TYPE_CHECKING:
     # Importing these loads textures and stuff with Jax.
-    # This is bad since we can't
+    # This is bad since we can't initialize jax distributed after jax is used.
     from craftax.craftax.craftax_state import EnvParams, EnvState
     from craftax.craftax.envs.craftax_symbolic_env import (  # noqa
         CraftaxSymbolicEnv,
         CraftaxSymbolicEnvNoAutoReset,
     )
 else:
-    EnvParams, EnvState = None, None
-    CraftaxSymbolicEnv, CraftaxSymbolicEnvNoAutoReset = None, None
+    EnvParams, EnvState = Any, Any
+    CraftaxSymbolicEnv, CraftaxSymbolicEnvNoAutoReset = Any, Any
 
+
+P = ParamSpec("P")
+OutT = TypeVar("OutT")
 
 logger = logging.getLogger(__name__)
 
@@ -116,208 +114,6 @@ else:
 # jax.config.update(
 #     "jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir"
 # )
-
-
-PRNGKey = Any
-Array = Any
-Shape = Tuple[int, ...]
-Dtype = Any  # this could be a real type?
-Axes = Union[int, Sequence[int]]
-
-
-class BatchRenorm(Module):
-    """BatchRenorm Module, implemented based on the Batch Renormalization paper (https://arxiv.org/abs/1702.03275).
-    and adapted from Flax's BatchNorm implementation:
-    https://github.com/google/flax/blob/ce8a3c74d8d1f4a7d8f14b9fb84b2cc76d7f8dbf/flax/linen/normalization.py#L228
-    """
-
-    use_running_average: Optional[bool] = None
-    axis: int = -1
-    momentum: float = 0.999
-    epsilon: float = 0.001
-    dtype: Optional[Dtype] = None
-    param_dtype: Dtype = jnp.float32
-    use_bias: bool = True
-    use_scale: bool = True
-    bias_init: Callable[[PRNGKey, Shape, Dtype], Array] = initializers.zeros
-    scale_init: Callable[[PRNGKey, Shape, Dtype], Array] = initializers.ones
-    axis_name: Optional[str] = None
-    axis_index_groups: Any = None
-    use_fast_variance: bool = True
-
-    @compact
-    def __call__(self, x: jax.Array, use_running_average: Optional[bool] = None):
-        use_running_average = merge_param(
-            "use_running_average", self.use_running_average, use_running_average
-        )
-        feature_axes = _canonicalize_axes(x.ndim, self.axis)
-        reduction_axes = tuple(i for i in range(x.ndim) if i not in feature_axes)
-        feature_shape = [x.shape[ax] for ax in feature_axes]
-        # todo: Do we have to sync stuff once we make this distributed?
-        ra_mean = self.variable(
-            "batch_stats", "mean", lambda s: jnp.zeros(s, jnp.float32), feature_shape
-        )
-        ra_var = self.variable(
-            "batch_stats", "var", lambda s: jnp.ones(s, jnp.float32), feature_shape
-        )
-
-        r_max = self.variable("batch_stats", "r_max", lambda s: s, 3)
-        d_max = self.variable("batch_stats", "d_max", lambda s: s, 5)
-        steps = self.variable("batch_stats", "steps", lambda s: s, 0)
-
-        if use_running_average:
-            mean, var = ra_mean.value, ra_var.value
-            custom_mean = mean
-            custom_var = var
-        else:
-            mean, var = _compute_stats(
-                x,
-                reduction_axes,
-                dtype=self.dtype,
-                axis_name=self.axis_name if not self.is_initializing() else None,
-                axis_index_groups=self.axis_index_groups,
-                use_fast_variance=self.use_fast_variance,
-            )
-            custom_mean = mean
-            custom_var = var
-            if not self.is_initializing():
-                # The code below is implemented following the Batch Renormalization paper
-                r = 1
-                d = 0
-                assert isinstance(mean, jax.Array)
-                assert isinstance(var, jax.Array)
-                assert isinstance(custom_var, jax.Array)
-                std = jnp.sqrt(var + self.epsilon)
-                ra_std = jnp.sqrt(ra_var.value + self.epsilon)
-                r = jax.lax.stop_gradient(std / ra_std)
-                r = jnp.clip(r, 1 / r_max.value, r_max.value)
-                d = jax.lax.stop_gradient((mean - ra_mean.value) / ra_std)
-                d = jnp.clip(d, -d_max.value, d_max.value)
-                tmp_var = var / (r**2)
-                tmp_mean = mean - d * jnp.sqrt(custom_var) / r
-
-                # Warm up batch renorm for 100_000 steps to build up proper running statistics
-                warmed_up = jnp.greater_equal(steps.value, 1000).astype(jnp.float32)
-                custom_var = warmed_up * tmp_var + (1.0 - warmed_up) * custom_var
-                custom_mean = warmed_up * tmp_mean + (1.0 - warmed_up) * custom_mean
-
-                ra_mean.value = (
-                    self.momentum * ra_mean.value + (1 - self.momentum) * mean
-                )
-                ra_var.value = self.momentum * ra_var.value + (1 - self.momentum) * var
-                steps.value += 1
-
-        return _normalize(
-            self,
-            x,
-            custom_mean,
-            custom_var,
-            reduction_axes,
-            feature_axes,
-            self.dtype,
-            self.param_dtype,
-            self.epsilon,
-            self.use_bias,
-            self.use_scale,
-            self.bias_init,
-            self.scale_init,
-        )
-
-
-class ScannedRNN(nn.Module):
-    @partial(
-        nn.scan,
-        variable_broadcast="params",
-        in_axes=0,
-        out_axes=0,
-        split_rngs={"params": False},
-    )
-    @nn.compact
-    def __call__(
-        self, carry: tuple[jax.Array, jax.Array], x: tuple[jax.Array, jax.Array]
-    ):
-        """Applies the module."""
-        rnn_state = carry
-        ins, resets = x
-        hidden_size = rnn_state[0].shape[-1]
-
-        init_rnn_state = self.initialize_carry(hidden_size, *resets.shape)
-        resets_mask = resets[:, np.newaxis]
-        rnn_state = jax.tree.map(
-            lambda init, old: jnp.where(resets_mask, init, old),
-            init_rnn_state,
-            rnn_state,
-        )
-
-        new_rnn_state, y = nn.OptimizedLSTMCell(hidden_size)(rnn_state, ins)
-        return new_rnn_state, y
-
-    @staticmethod
-    def initialize_carry(hidden_size, *batch_size):
-        # Use a dummy key since the default state init fn is just zeros.
-        return nn.OptimizedLSTMCell(hidden_size, parent=None).initialize_carry(
-            jax.random.PRNGKey(0), (*batch_size, hidden_size)
-        )
-
-
-class RNNQNetwork(nn.Module):
-    action_dim: int
-    hidden_size: int = 512
-    num_layers: int = 4
-    num_rnn_layers: int = 1
-    norm_input: bool = False
-    norm_type: Literal["layer_norm", "batch_norm"] | None = "layer_norm"
-    dueling: bool = False
-    add_last_action: bool = False
-
-    @nn.compact
-    def __call__(
-        self,
-        hidden: Sequence[tuple[jax.Array, jax.Array]],
-        x: jax.Array,
-        done: jax.Array,
-        last_action: jax.Array,
-        train: bool = False,
-    ):
-        if self.norm_type == "layer_norm":
-            normalize = lambda x: nn.LayerNorm()(x)  # noqa
-        elif self.norm_type == "batch_norm":
-            normalize = lambda x: BatchRenorm(use_running_average=not train)(x)  # noqa
-        else:
-            normalize = lambda x: x  # noqa
-
-        if self.norm_input:
-            x = BatchRenorm(use_running_average=not train)(x)
-        else:
-            # dummy normalize input in any case for global compatibility
-            x_dummy = BatchRenorm(use_running_average=not train)(x)  # noqa (actually changes something?)
-
-        for _layer_index in range(self.num_layers):
-            x = nn.Dense(self.hidden_size)(x)
-            x = normalize(x)
-            x = nn.relu(x)
-
-        # add last action to the input of the rnn
-        if self.add_last_action:
-            last_action = jax.nn.one_hot(last_action, self.action_dim)
-            x = jnp.concatenate([x, last_action], axis=-1)
-
-        new_hidden: list[tuple[jax.Array, jax.Array]] = []
-        # NOTE: shouldn't this be some sort of scan?
-        for i in range(self.num_rnn_layers):
-            rnn_in = (x, done)
-            hidden_aux, x = ScannedRNN()(hidden[i], rnn_in)
-            new_hidden.append(hidden_aux)
-
-        q_vals = nn.Dense(self.action_dim)(x)
-
-        return new_hidden, q_vals
-
-    def initialize_carry(self, *batch_size: int):
-        return [
-            ScannedRNN.initialize_carry(self.hidden_size, *batch_size)
-            for _ in range(self.num_rnn_layers)
-        ]
 
 
 class Transition(flax.struct.PyTreeNode):
@@ -424,14 +220,6 @@ class Config(TypedDict):
     TEST_NUM_STEPS: int
 
 
-from typing import Concatenate
-
-from jax.experimental.shard_map import AxisName, Specs, shard_map
-
-P = ParamSpec("P")
-OutT = TypeVar("OutT")
-
-
 def p_shard_map(
     in_specs: Specs,
     out_specs: Specs,
@@ -529,6 +317,100 @@ def get_distributed_testing_fn(
 per_device = PartitionSpec("batch")
 replicated = PartitionSpec()
 
+
+@jit
+@p_shard_map(
+    in_specs=(
+        (
+            replicated,  # train_state: CustomTrainState
+            per_device,  # expl_state: _ExplorationState
+            per_device,  # rng: chex.PRNGKey
+        ),
+        replicated,  # update
+    ),
+    out_specs=(
+        (
+            replicated,  # train_state: CustomTrainState
+            per_device,  # expl_state: _ExplorationState
+            per_device,  # rng: chex.PRNGKey
+        ),
+        replicated,  # metrics
+    ),
+    check_rep=False,  # get weird error with scan input / output sharding being different?
+)
+def distributed_train_epoch(
+    carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
+    epoch: jax.Array,
+    *,
+    config: Static[Config],
+    env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
+    network: Static[RNNQNetwork],
+    env_params: Static[EnvParams],
+    eps_scheduler: Static[optax.Schedule],
+):
+    train_state, exploration_state, rng = carry
+    assert rng.shape == (1,)  # shard_map does this.
+    rng = rng[0]
+    num_steps_per_env: int = config["NUM_STEPS"]
+    num_envs: int = config["NUM_ENVS"]
+
+    rng, actor_rng, env_rng = jax.random.split(rng, 3)
+    (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
+        (train_state, exploration_state),
+        epoch,
+        env_base_rng=env_rng,
+        actor_base_rng=actor_rng,
+        num_envs=num_envs,
+        num_steps_per_env=num_steps_per_env,
+        network=network,
+        num_minibatches=config["NUM_MINIBATCHES"],
+        gamma=config["GAMMA"],
+        lambda_=config["LAMBDA"],
+        env=env,
+        env_params=env_params,
+        eps_scheduler=eps_scheduler,
+        reward_scaling_coefficient=config["REW_SCALE"],
+    )
+    returned_episode = infos["returned_episode"]
+    assert isinstance(returned_episode, jax.Array)
+
+    metrics_to_sum = ["returned_episode", "timestep"]
+    # todo: Simplify
+
+    mean_infos_from_completed_episodes = jax.tree.map(
+        lambda x: jnp.mean(x, where=returned_episode),
+        {k: v for k, v in infos.items() if k != "returned_episode"},
+    )
+    worker_metrics = {
+        "td_loss": loss.mean(),  # mean of the `NUM_MINIBATCHES` updates
+        "qvals": qvals.mean(),
+        "returned_episode": returned_episode.sum(),
+        **mean_infos_from_completed_episodes,
+    }
+    # jax.debug.print("rng: {} Loss {}", rng, loss)
+    # Some metrics shouldn't be averaged! They should be summed.
+    # for example `returned_episode`w
+    # todo: Check if the achivements should be averaged.
+    summed_metrics = jax.lax.psum(
+        {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
+        axis_name="batch",
+    )
+    averaged_metrics = jax.lax.pmean(
+        {k: v for k, v in worker_metrics.items() if k not in metrics_to_sum},
+        axis_name="batch",
+    )
+    metrics = {**summed_metrics, **averaged_metrics}
+
+    # TODO: Figure out why this isn't already the case
+    new_train_state = dataclasses.replace(
+        new_train_state,
+        timesteps=train_state.timesteps + config["NUM_STEPS"] * num_envs * jax.device_count(),
+    )
+
+    rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
+    return (new_train_state, exploration_state, rng), metrics
+
+
 # todo: look into using CLU from google maybe?
 # Handy shortcut to create create async logging/tensorboard writer.
 # writer = metric_writers.create_default_writer("logs")
@@ -573,9 +455,7 @@ def train(
 
     # todo: this is weird, fix this later where the schedulers are used.
     num_epochs = int(config["TOTAL_TIMESTEPS"] / env_steps_per_loop_iteration)
-    num_updates_decay = int(
-        config["TOTAL_TIMESTEPS_DECAY"] / env_steps_per_loop_iteration
-    )
+    num_updates_decay = int(config["TOTAL_TIMESTEPS_DECAY"] / env_steps_per_loop_iteration)
     assert config["EPS_DECAY"] * num_updates_decay > 0
 
     eps_scheduler = optax.linear_schedule(
@@ -679,7 +559,7 @@ def train(
         ),
         check_rep=False,  # get weird error with scan input / output sharding being different?
     )
-    def distributed_train_epoch(
+    def _distributed_train_epoch(
         carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
         epoch: jax.Array,
     ):
@@ -737,8 +617,7 @@ def train(
         # TODO: Figure out why this isn't already the case
         new_train_state = dataclasses.replace(
             new_train_state,
-            timesteps=train_state.timesteps
-            + config["NUM_STEPS"] * num_envs * jax.device_count(),
+            timesteps=train_state.timesteps + config["NUM_STEPS"] * num_envs * jax.device_count(),
         )
 
         rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
@@ -767,8 +646,14 @@ def train(
     )
     for epoch in pbar:
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
+            mesh,
             (train_state, exploration_state, rngs),
             epoch,
+            network=network,
+            config=config,
+            env=env,
+            env_params=env_params,
+            eps_scheduler=eps_scheduler,
         )
         wandb.log(train_metrics, step=train_state.timesteps)
         # logger.info(f"Epoch {epoch}: {metrics_str}")
@@ -791,9 +676,7 @@ def train(
     env_key = test_rng
     test_metrics = distributed_test_fn(train_state, env_key, actor_keys)
     logger.info(f"Test Metrics: {test_metrics}")
-    wandb.log(
-        {f"test/{k}": v for k, v in test_metrics.items()}, step=train_state.timesteps
-    )
+    wandb.log({f"test/{k}": v for k, v in test_metrics.items()}, step=train_state.timesteps)
 
     # runner_state, metrics = jax.lax.scan(
     #     jax.jit(train_epoch),
@@ -811,11 +694,7 @@ def train(
 
 
 def metrics_str(metrics: dict[str, jax.Array]):
-    return {
-        k: v.item()
-        for k, v in metrics.items()
-        if not k.startswith("Achievements") or v != 0
-    }
+    return {k: v.item() for k, v in metrics.items() if not k.startswith("Achievements") or v != 0}
 
 
 class Metrics(TypedDict):
@@ -1257,9 +1136,7 @@ def loss_fn(
         jnp.expand_dims(minibatch.action, axis=-1),
         axis=-1,
     ).squeeze(axis=-1)  # (num_steps, num_agents, batch_size,)
-    chosen_action_qvals = chosen_action_qvals[:-1].reshape(
-        -1
-    )  # (num_steps-1*batch_size,)
+    chosen_action_qvals = chosen_action_qvals[:-1].reshape(-1)  # (num_steps-1*batch_size,)
 
     loss = 0.5 * jnp.square(chosen_action_qvals - target).mean()
 
@@ -1308,9 +1185,7 @@ def _get_target(
 
 
 @jit
-def preprocess_transition(
-    x: jax.Array, shuffle_rng: jax.Array, num_minibatches: Static[int]
-):
+def preprocess_transition(x: jax.Array, shuffle_rng: jax.Array, num_minibatches: Static[int]):
     # x: (num_steps, num_envs, ...)
     return (
         jax.random.permutation(shuffle_rng, x, axis=1)  # shuffle the transitions
@@ -1465,9 +1340,7 @@ def eps_greedy_exploration(rng: chex.PRNGKey, q_vals: jax.Array, eps: jax.Array)
         jax.random.uniform(rng_e, greedy_actions.shape) < eps,
         # sample random actions
         # todo: shouldn't this use the action space from the environment instead?
-        jax.random.randint(
-            rng_a, shape=greedy_actions.shape, minval=0, maxval=q_vals.shape[-1]
-        ),
+        jax.random.randint(rng_a, shape=greedy_actions.shape, minval=0, maxval=q_vals.shape[-1]),
         greedy_actions,
     )
     return chosed_actions
@@ -1492,12 +1365,9 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
         level=logging.INFO,
         # Add the [{local_rank}/{num_processes}] prefix to log messages
         format=(
-            (f"[{local_rank + 1}/{num_processes}] " if num_processes > 1 else "")
-            + "%(message)s"
+            (f"[{local_rank + 1}/{num_processes}] " if num_processes > 1 else "") + "%(message)s"
         ),
-        handlers=[
-            rich.logging.RichHandler(show_time=False, rich_tracebacks=True, markup=True)
-        ],
+        handlers=[rich.logging.RichHandler(show_time=False, rich_tracebacks=True, markup=True)],
         force=True,
     )
     if verbose == 0:
@@ -1511,18 +1381,14 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
         logger.setLevel(logging.DEBUG)
 
     logging.getLogger("jax").setLevel(
-        logging.DEBUG
-        if verbose == 3
-        else logging.INFO
-        if verbose == 2
-        else logging.WARNING
+        logging.DEBUG if verbose == 3 else logging.INFO if verbose == 2 else logging.WARNING
     )
 
 
-@hydra.main(version_base=None, config_path="scaling_pqn/configs", config_name="scaled")
-def main(_config: DictConfig):
+@hydra.main(version_base=None, config_path="./configs", config_name="scaled")
+def main(config: Config):
     dist_env = SlurmDistributedEnv()
-    setup_logging(dist_env.global_rank, dist_env.num_tasks, _config.get("LOG_LEVEL", 2))
+    setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 2))
     task_gpus = list(range(dist_env.gpus_per_task))
     # If we didn't use srun and used more than one task per node
     # (e.g. one task per GPU, we would use this):
@@ -1532,7 +1398,8 @@ def main(_config: DictConfig):
     #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
     #     )
     # )
-    # todo: adjust if we want to do one task per gpu.
+    # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
+    # doesn't quite work in Jax.
     jax_distributed_initialize(local_device_ids=task_gpus)
 
     # Note: the import needs to be done here, because it loads textures and such using jax.
@@ -1541,14 +1408,11 @@ def main(_config: DictConfig):
         CraftaxSymbolicEnvNoAutoReset,
     )
 
-    _config = OmegaConf.to_container(_config)
+    _config = OmegaConf.to_container(config)
     assert isinstance(_config, dict)
     if dist_env.global_rank == 0:
         print("Distributed env:\n", yaml.dump(dataclasses.asdict(dist_env)))
-        print("Config:\n", OmegaConf.to_yaml(_config))
-
-    # todo: This pattern is bad, why is there even an `alg` config group? Makes no sense.
-    config: Config = {**_config, **_config["alg"]}  # type: ignore
+        print("Config:\n", yaml.dump(_config))
 
     alg_name = config.get("ALG_NAME", "pqn_rnn")
     env_name = config["ENV_NAME"]
@@ -1563,9 +1427,9 @@ def main(_config: DictConfig):
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
 
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
-    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config[
-        "NUM_MINIBATCHES"
-    ] == 0, "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config["NUM_MINIBATCHES"] == 0, (
+        "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+    )
 
     # todo: Would like to remove this "optimistic resets" wrapper, since it would make the code much simpler
     # and give us explicit control over the vmapping of step/reset.
@@ -1618,9 +1482,7 @@ def main(_config: DictConfig):
         os.makedirs(save_dir, exist_ok=True)
         OmegaConf.save(
             config,
-            os.path.join(
-                save_dir, f"{alg_name}_{env_name}_seed{config['SEED']}_config.yaml"
-            ),
+            os.path.join(save_dir, f"{alg_name}_{env_name}_seed{config['SEED']}_config.yaml"),
         )
 
         for i, rng in enumerate([rng]):
@@ -1652,11 +1514,7 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
         group=str(dist_env.job_id),
         mode=_config["WANDB_MODE"],
         config=dict(
-            **{
-                k: v
-                for k, v in _config.items()
-                if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]
-            },
+            **{k: v for k, v in _config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
             dist_env=dataclasses.asdict(dist_env),
         ),
     )

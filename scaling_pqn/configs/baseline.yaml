@@ -9,8 +9,7 @@ HYP_TUNE: False
 WANDB_MODE: "disabled" # set to online to activate wandb
 ENTITY: ""
 PROJECT: ""
-alg:
-  WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
+WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
 
 # where to save the params (if None, will not save)
 SAVE_PATH: "./models"
