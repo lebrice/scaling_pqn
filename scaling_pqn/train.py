@@ -579,7 +579,7 @@ def train(
     checkpoint_manager = ocp.CheckpointManager(
         checkpoint_dir,
         options=options,
-        item_names=RunnerState._fields,
+        # item_names=RunnerState._fields,
         # checkpointers=ocp.StandardCheckpointer(),
     )
 
@@ -591,7 +591,6 @@ def train(
         # checkpointer = ocp.StandardCheckpointer()
         if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
             checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            (checkpoint_dir / "config.yaml").write_text(yaml.dump(config))
             checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))
             return initial_runner_state
 
@@ -603,12 +602,25 @@ def train(
         return runner_state
 
     runner_state = resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
-    config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
+    # config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
+    from clu import metric_writers
 
+    # Handy shortcut to create create async logging/tensorboard writer.
+    writer = metric_writers.create_default_writer(checkpoint_dir)
+    from clu import periodic_actions
+
+    total_steps = 100
+    hooks = [
+        # Outputs progress via metric writer (in this case logs & TensorBoard).
+        periodic_actions.ReportProgress(
+            num_train_steps=total_steps, every_steps=10, writer=writer
+        ),
+        periodic_actions.Profile(logdir=checkpoint_dir),
+    ]
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     train_metrics = {}
     pbar = tqdm.tqdm(
-        jnp.arange(current_epoch, num_epochs),
+        range(current_epoch, num_epochs),
         desc="Training",
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
         unit_scale=env_steps_per_loop_iteration,
@@ -623,6 +635,10 @@ def train(
         wandb.log(train_metrics, step=train_state.timesteps)
         # logger.info(f"Epoch {epoch}: {metrics_str}")
         pbar.set_postfix(metrics_str(train_metrics))
+
+        for hook in hooks:
+            hook(epoch)
+
         checkpoint_manager.save(
             epoch,
             args=ocp.args.StandardSave(
