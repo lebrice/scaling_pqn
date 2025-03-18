@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eof pipefail
+git_status=`git status --porcelain`
+# todo: Add a cli flag that adds all changes, makes a commit.
+if [[ ! -z $git_status ]]; then
+    echo "Your working directory is dirty! Please add and commit changes before continuing."
+    exit 1
+fi;
+
+git_commit=`git rev-parse HEAD`
+job=`sbatch --parseable "$@"`
+echo "Launched job $job_id"

@@ -318,97 +318,102 @@ per_device = PartitionSpec("batch")
 replicated = PartitionSpec()
 
 
-@p_shard_map(
-    in_specs=(
-        (
-            replicated,  # train_state: CustomTrainState
-            per_device,  # expl_state: _ExplorationState
-            per_device,  # rng: chex.PRNGKey
-        ),
-        replicated,  # update
-    ),
-    out_specs=(
-        (
-            replicated,  # train_state: CustomTrainState
-            per_device,  # expl_state: _ExplorationState
-            per_device,  # rng: chex.PRNGKey
-        ),
-        replicated,  # metrics
-    ),
-    check_rep=False,  # get weird error with scan input / output sharding being different?
-)
-@jit
-def distributed_train_epoch(
-    carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
-    epoch: jax.Array,
-    *,
+def get_distributed_train_epoch_fn(
+    mesh: Static[Mesh],
     config: Static[Config],
     env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
     network: Static[RNNQNetwork],
     env_params: Static[EnvParams],
     eps_scheduler: Static[optax.Schedule],
 ):
-    train_state, exploration_state, rng = carry
-    assert rng.shape == (1,)  # shard_map does this.
-    rng = rng[0]
-    num_steps_per_env: int = config["NUM_STEPS"]
-    num_envs: int = config["NUM_ENVS"]
-
-    rng, actor_rng, env_rng = jax.random.split(rng, 3)
-    (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
-        (train_state, exploration_state),
-        epoch,
-        env_base_rng=env_rng,
-        actor_base_rng=actor_rng,
-        num_envs=num_envs,
-        num_steps_per_env=num_steps_per_env,
-        network=network,
-        num_minibatches=config["NUM_MINIBATCHES"],
-        gamma=config["GAMMA"],
-        lambda_=config["LAMBDA"],
-        env=env,
-        env_params=env_params,
-        eps_scheduler=eps_scheduler,
-        reward_scaling_coefficient=config["REW_SCALE"],
+    @functools.partial(
+        shard_map,
+        mesh=mesh,
+        in_specs=(
+            (
+                replicated,  # train_state: CustomTrainState
+                per_device,  # expl_state: _ExplorationState
+                per_device,  # rng: chex.PRNGKey
+            ),
+            replicated,  # update
+        ),
+        out_specs=(
+            (
+                replicated,  # train_state: CustomTrainState
+                per_device,  # expl_state: _ExplorationState
+                per_device,  # rng: chex.PRNGKey
+            ),
+            replicated,  # metrics
+        ),
+        check_rep=False,  # get weird error with scan input / output sharding being different?
     )
-    returned_episode = infos["returned_episode"]
-    assert isinstance(returned_episode, jax.Array)
+    def distributed_train_epoch(
+        carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
+        epoch: jax.Array,
+    ):
+        train_state, exploration_state, rng = carry
+        assert rng.shape == (1,)  # shard_map does this.
+        rng = rng[0]
+        num_steps_per_env: int = config["NUM_STEPS"]
+        num_envs: int = config["NUM_ENVS"]
 
-    metrics_to_sum = ["returned_episode", "timestep"]
-    # todo: Simplify
+        rng, actor_rng, env_rng = jax.random.split(rng, 3)
+        (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
+            (train_state, exploration_state),
+            epoch,
+            env_base_rng=env_rng,
+            actor_base_rng=actor_rng,
+            num_envs=num_envs,
+            num_steps_per_env=num_steps_per_env,
+            network=network,
+            num_minibatches=config["NUM_MINIBATCHES"],
+            gamma=config["GAMMA"],
+            lambda_=config["LAMBDA"],
+            env=env,
+            env_params=env_params,
+            eps_scheduler=eps_scheduler,
+            reward_scaling_coefficient=config["REW_SCALE"],
+        )
+        returned_episode = infos["returned_episode"]
+        assert isinstance(returned_episode, jax.Array)
 
-    mean_infos_from_completed_episodes = jax.tree.map(
-        lambda x: jnp.mean(x, where=returned_episode),
-        {k: v for k, v in infos.items() if k != "returned_episode"},
-    )
-    worker_metrics = {
-        "td_loss": loss.mean(),  # mean of the `NUM_MINIBATCHES` updates
-        "qvals": qvals.mean(),
-        "returned_episode": returned_episode.sum(),
-        **mean_infos_from_completed_episodes,
-    }
-    # jax.debug.print("rng: {} Loss {}", rng, loss)
-    # Some metrics shouldn't be averaged! They should be summed.
-    # for example `returned_episode`w
-    # todo: Check if the achivements should be averaged.
-    summed_metrics = jax.lax.psum(
-        {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
-        axis_name="batch",
-    )
-    averaged_metrics = jax.lax.pmean(
-        {k: v for k, v in worker_metrics.items() if k not in metrics_to_sum},
-        axis_name="batch",
-    )
-    metrics = {**summed_metrics, **averaged_metrics}
+        metrics_to_sum = ["returned_episode", "timestep"]
+        # todo: Simplify
 
-    # TODO: Figure out why this isn't already the case
-    new_train_state = dataclasses.replace(
-        new_train_state,
-        timesteps=train_state.timesteps + config["NUM_STEPS"] * num_envs * jax.device_count(),
-    )
+        mean_infos_from_completed_episodes = jax.tree.map(
+            lambda x: jnp.mean(x, where=returned_episode),
+            {k: v for k, v in infos.items() if k != "returned_episode"},
+        )
+        worker_metrics = {
+            "td_loss": loss.mean(),  # mean of the `NUM_MINIBATCHES` updates
+            "qvals": qvals.mean(),
+            "returned_episode": returned_episode.sum(),
+            **mean_infos_from_completed_episodes,
+        }
+        # jax.debug.print("rng: {} Loss {}", rng, loss)
+        # Some metrics shouldn't be averaged! They should be summed.
+        # for example `returned_episode`w
+        # todo: Check if the achivements should be averaged.
+        summed_metrics = jax.lax.psum(
+            {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
+            axis_name="batch",
+        )
+        averaged_metrics = jax.lax.pmean(
+            {k: v for k, v in worker_metrics.items() if k not in metrics_to_sum},
+            axis_name="batch",
+        )
+        metrics = {**summed_metrics, **averaged_metrics}
 
-    rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
-    return (new_train_state, exploration_state, rng), metrics
+        # TODO: Figure out why this isn't already the case
+        new_train_state = dataclasses.replace(
+            new_train_state,
+            timesteps=train_state.timesteps + config["NUM_STEPS"] * num_envs * jax.device_count(),
+        )
+
+        rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
+        return (new_train_state, exploration_state, rng), metrics
+
+    return distributed_train_epoch
 
 
 # todo: look into using CLU from google maybe?
@@ -532,97 +537,15 @@ def train(
         test_num_envs=test_num_envs,
         eps_test=config["EPS_TEST"],
     )
-    # Replicate the training state on each device.
-    # TODO: Unclear, should we use this? Or use shard_map? or pmap?
-    # runner_state = flax.jax_utils.replicate(runner_state)
-    # from clu.metrics import LastValue
 
-    @jit
-    @functools.partial(
-        shard_map,
+    distributed_train_epoch = get_distributed_train_epoch_fn(
         mesh=mesh,
-        in_specs=(
-            (
-                replicated,  # train_state: CustomTrainState
-                per_device,  # expl_state: _ExplorationState
-                per_device,  # rng: chex.PRNGKey
-            ),
-            replicated,  # update
-        ),
-        out_specs=(
-            (
-                replicated,  # train_state: CustomTrainState
-                per_device,  # expl_state: _ExplorationState
-                per_device,  # rng: chex.PRNGKey
-            ),
-            replicated,  # metrics
-        ),
-        check_rep=False,  # get weird error with scan input / output sharding being different?
+        config=config,
+        env=env,
+        network=network,
+        env_params=env_params,
+        eps_scheduler=eps_scheduler,
     )
-    def _distributed_train_epoch(
-        carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
-        epoch: jax.Array,
-    ):
-        train_state, exploration_state, rng = carry
-        assert rng.shape == (1,)  # shard_map does this.
-        rng = rng[0]
-        num_steps_per_env: int = config["NUM_STEPS"]
-        rng, actor_rng, env_rng = jax.random.split(rng, 3)
-        (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
-            (train_state, exploration_state),
-            epoch,
-            env_base_rng=env_rng,
-            actor_base_rng=actor_rng,
-            num_envs=num_envs,
-            num_steps_per_env=num_steps_per_env,
-            network=network,
-            num_minibatches=config["NUM_MINIBATCHES"],
-            gamma=config["GAMMA"],
-            lambda_=config["LAMBDA"],
-            env=env,
-            env_params=env_params,
-            eps_scheduler=eps_scheduler,
-            reward_scaling_coefficient=config["REW_SCALE"],
-        )
-        returned_episode = infos["returned_episode"]
-        assert isinstance(returned_episode, jax.Array)
-
-        metrics_to_sum = ["returned_episode", "timestep"]
-        # todo: Simplify
-
-        mean_infos_from_completed_episodes = jax.tree.map(
-            lambda x: jnp.mean(x, where=returned_episode),
-            {k: v for k, v in infos.items() if k != "returned_episode"},
-        )
-        worker_metrics = {
-            "td_loss": loss.mean(),  # mean of the `NUM_MINIBATCHES` updates
-            "qvals": qvals.mean(),
-            "returned_episode": returned_episode.sum(),
-            **mean_infos_from_completed_episodes,
-        }
-        # jax.debug.print("rng: {} Loss {}", rng, loss)
-        # Some metrics shouldn't be averaged! They should be summed.
-        # for example `returned_episode`w
-        # todo: Check if the achivements should be averaged.
-        summed_metrics = jax.lax.psum(
-            {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
-            axis_name="batch",
-        )
-        averaged_metrics = jax.lax.pmean(
-            {k: v for k, v in worker_metrics.items() if k not in metrics_to_sum},
-            axis_name="batch",
-        )
-        metrics = {**summed_metrics, **averaged_metrics}
-
-        # TODO: Figure out why this isn't already the case
-        new_train_state = dataclasses.replace(
-            new_train_state,
-            timesteps=train_state.timesteps + config["NUM_STEPS"] * num_envs * jax.device_count(),
-        )
-
-        rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
-        return (new_train_state, exploration_state, rng), metrics
-
     # todo: Would be nice to be able restart from an existing
     # checkpoint by changing this to a jax.lax.fori_loop of some sort instead of a scan!
 
@@ -644,16 +567,11 @@ def train(
         unit_scale=env_steps_per_loop_iteration,
         unit="Environment steps",
     )
+
     for epoch in pbar:
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
-            mesh,
             (train_state, exploration_state, rngs),
             epoch,
-            network=network,
-            config=config,
-            env=env,
-            env_params=env_params,
-            eps_scheduler=eps_scheduler,
         )
         wandb.log(train_metrics, step=train_state.timesteps)
         # logger.info(f"Epoch {epoch}: {metrics_str}")
