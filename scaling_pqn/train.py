@@ -18,6 +18,7 @@ import os
 import sys
 import time
 import typing
+import warnings
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -46,7 +47,9 @@ import numpy as np
 import omegaconf
 import optax
 import orbax.checkpoint as obc  # noqa
+import orbax.checkpoint as ocp
 import rich.logging
+import rich.syntax
 import tqdm
 import yaml
 from craftax.craftax_env import make_craftax_env_from_name
@@ -546,17 +549,61 @@ def train(
         env_params=env_params,
         eps_scheduler=eps_scheduler,
     )
-    # todo: Would be nice to be able restart from an existing
-    # checkpoint by changing this to a jax.lax.fori_loop of some sort instead of a scan!
-
-    # Give a different rng key for each device.
-    rngs = jax.random.split(rng, jax.device_count())
 
     # dist_env = SlurmDistributedEnv()
     # writer = clu.metric_writers.create_default_writer(
     #     logdir=SCRATCH / "logs" / str(dist_env.job_id),
     #     just_logging=jax.process_index() != 0,
     # )
+    # checkpointer = ocp.Checkpointer(ocp.CompositeCheckpointHandler())
+
+    # Keeps a maximum of 3 checkpoints, and only saves every other step.
+    checkpoint_dir = Path(config["SAVE_PATH"]) if "SAVE_PATH" in config else None
+
+    # 'checkpoint_name' must not already exist.
+
+    # Give a different rng key for each device.
+    rngs = jax.random.split(rng, jax.device_count())
+    runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
+    if checkpoint_dir is None:
+        default_checkpoint_dir = Path("logs/default").resolve()
+        print(f"Using a default checkpoint dir of {default_checkpoint_dir}")
+        if default_checkpoint_dir.exists():
+            warnings.warn(
+                RuntimeWarning(f"Removing previous contents of {default_checkpoint_dir}")
+            )
+        ocp.test_utils.erase_and_create_empty(default_checkpoint_dir)
+        checkpoint_dir = default_checkpoint_dir
+
+    options = ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=10)
+    checkpoint_manager = ocp.CheckpointManager(
+        checkpoint_dir,
+        options=options,
+        item_names=RunnerState._fields,
+        # checkpointers=ocp.StandardCheckpointer(),
+    )
+
+    def resume_if_checkpoint_exists(
+        checkpoint_dir: Path,
+        checkpoint_manager: ocp.CheckpointManager,
+        initial_runner_state: RunnerState,
+    ) -> RunnerState:
+        # checkpointer = ocp.StandardCheckpointer()
+        if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            (checkpoint_dir / "config.yaml").write_text(yaml.dump(config))
+            checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))
+            return initial_runner_state
+
+        _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
+        runner_state = checkpoint_manager.restore(
+            checkpoint_manager.latest_step(), args=ocp.args.StandardRestore(_shapes_dtypes)
+        )
+        assert isinstance(runner_state, RunnerState)
+        return runner_state
+
+    runner_state = resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
+    config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
 
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     train_metrics = {}
@@ -576,7 +623,12 @@ def train(
         wandb.log(train_metrics, step=train_state.timesteps)
         # logger.info(f"Epoch {epoch}: {metrics_str}")
         pbar.set_postfix(metrics_str(train_metrics))
-
+        checkpoint_manager.save(
+            epoch,
+            args=ocp.args.StandardSave(
+                RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
+            ),
+        )
         # Disabling this for now to just measure the training throughput.
         # if epoch > 0 and epoch % 10 == 0:
         #     val_rng = rng
@@ -588,6 +640,7 @@ def train(
         #     pbar.set_postfix(metrics_str(val_metrics))
         #     wandb.log(val_metrics, step=train_state.timesteps)
 
+    checkpoint_manager.wait_until_finished()
     # todo: should have a `test_rng` that is clearly separated from `rng`.
     test_rng = rng
     actor_keys = jax.random.split(test_rng, jax.device_count())
@@ -1329,8 +1382,10 @@ def main(config: Config):
     _config = OmegaConf.to_container(config)
     assert isinstance(_config, dict)
     if dist_env.global_rank == 0:
-        print("Distributed env:\n", yaml.dump(dataclasses.asdict(dist_env)))
-        print("Config:\n", yaml.dump(_config))
+        print("Distributed env:")
+        rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
+        print("Config:")
+        rich.print(rich.syntax.Syntax(yaml.dump(_config), lexer="yaml"))
 
     alg_name = config.get("ALG_NAME", "pqn_rnn")
     env_name = config["ENV_NAME"]

@@ -1,5 +1,6 @@
 defaults:
   - baseline
+  - _self_
 NUM_ENVS: 3072
 lr_scaler:
   _target_: scaling_pqn.lr_scaling.linear

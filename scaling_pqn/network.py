@@ -240,6 +240,11 @@ def hl_gauss_transform(
 class RNNClassifierQNetwork(nn.Module):
     """RNN Q-network that uses the cross-entropy loss instead of MSE."""
 
+    min_value: float
+    max_value: float
+    num_bins: int
+    sigma: float
+
     action_dim: int
     hidden_size: int = 512
     num_layers: int = 4
@@ -258,6 +263,14 @@ class RNNClassifierQNetwork(nn.Module):
         last_action: jax.Array,
         train: bool = False,
     ):
+        # unused.
+        to_probs, from_probs = hl_gauss_transform(
+            min_value=self.min_value,
+            max_value=self.max_value,
+            num_bins=self.num_bins,
+            sigma=self.sigma,
+        )
+
         if self.norm_type == "layer_norm":
             normalize = lambda x: nn.LayerNorm()(x)  # noqa
         elif self.norm_type == "batch_norm":
@@ -288,7 +301,7 @@ class RNNClassifierQNetwork(nn.Module):
             hidden_aux, x = ScannedRNN()(hidden[i], rnn_in)
             new_hidden.append(hidden_aux)
 
-        q_vals = nn.Dense(self.action_dim)(x)
+        q_vals = nn.DenseGeneral((self.action_dim, self.num_bins))(x)
 
         return new_hidden, q_vals
 
