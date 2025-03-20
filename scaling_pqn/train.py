@@ -435,7 +435,7 @@ def get_distributed_train_epoch_fn(
 def train(
     rng: chex.PRNGKey,  # global base rng (same on all nodes and tasks).
     config: Static[Config],
-    basic_env: Static[CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset],
+    base_env: Static[CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset],
     env_params: Static[EnvParams],
 ) -> Results:
     num_envs: int = config["NUM_ENVS"]
@@ -444,7 +444,7 @@ def train(
     # Purely data-parallel for now.
     mesh = jax.make_mesh((jax.device_count(),), ("batch"))
 
-    log_env = LogWrapper(basic_env)
+    log_env = LogWrapper(base_env)
 
     # TODO: really wish that we didn't have to use this. The code in there is pretty confusing.
     if config["USE_OPTIMISTIC_RESETS"]:
@@ -1430,11 +1430,11 @@ def main(dict_config: omegaconf.DictConfig):
 
     # todo: Would like to remove this "optimistic resets" wrapper, since it would make the code much simpler
     # and give us explicit control over the vmapping of step/reset.
-    basic_env = make_craftax_env_from_name(
+    base_env = make_craftax_env_from_name(
         config["ENV_NAME"], auto_reset=not config["USE_OPTIMISTIC_RESETS"]
     )
-    assert isinstance(basic_env, CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset)
-    env_params = basic_env.default_params
+    assert isinstance(base_env, CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset)
+    env_params = base_env.default_params
 
     # TODO: Disabling multiple seeds for now, to make it simpler to learn how to distribute
     # this across devices.
@@ -1447,7 +1447,7 @@ def main(dict_config: omegaconf.DictConfig):
         train(
             rng,
             config=FrozenDict(config),  # type: ignore
-            basic_env=basic_env,
+            base_env=base_env,
             env_params=env_params,
         )
     )

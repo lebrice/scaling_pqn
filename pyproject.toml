@@ -26,7 +26,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-atari = ["envpool>=0.8.4"]
+# todo: would be nice to have. Not required atm though.
+# atari = ["envpool>=0.8.4"]
 
 [tool.uv.sources]
 xtils = [{ git = "https://github.com/jessefarebro/xtils" }]
