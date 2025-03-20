@@ -9,4 +9,4 @@ lr_scaler:
   num_envs: $NUM_ENVS
 
 # Here we run the job in multiple chunks of 3 hours using job arrays.
-SAVE_PATH: logs/${oc.env:SLURM_ARRAY_JOB_ID}
+SAVE_PATH: logs/${oc.env:SLURM_ARRAY_JOB_ID,${oc.env:SLURM_JOB_ID}}

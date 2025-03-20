@@ -33,6 +33,7 @@ from typing import (
 )
 
 import chex
+import einops
 import flax.jax_utils
 import flax.struct
 import hydra
@@ -920,47 +921,6 @@ def _greedy_env_step(
     return new_expl_state, info
 
 
-# UNUSED:
-def _collect_transitions_and_update_buffer(
-    exploration_state: ExplorationState,
-    actor_rng: chex.PRNGKey,
-    env_rng: chex.PRNGKey,
-    num_steps: int,
-    transition_buffer: Transition,
-    network: Static[RNNQNetwork],
-    train_state: CustomTrainState,
-    eps_scheduler: Static[optax.Schedule],
-    env: Static[BatchEnvWrapper],
-    env_params: Static[EnvParams],
-    num_envs: Static[int],
-    reward_scaling_coefficient: float = 1.0,
-):
-    exploration_state, (_transitions, infos) = jax.lax.scan(
-        lambda expl_state, step: step_env(
-            expl_state,
-            step,
-            action_selection_rng=actor_rng,
-            env_step_rng=env_rng,
-            network=network,
-            train_state=train_state,
-            eps_scheduler=eps_scheduler,
-            env=env,
-            env_params=env_params,
-            num_envs=num_envs,
-            reward_scaling_coefficient=reward_scaling_coefficient,
-        ),
-        init=exploration_state,
-        xs=jnp.arange(num_steps),  # None
-        length=num_steps,
-    )
-    transition_buffer = jax.tree.map(
-        lambda x, y: jnp.concatenate([x[num_steps:], y], axis=0),
-        transition_buffer,
-        _transitions,
-    )
-    return exploration_state, transition_buffer, infos
-
-
 @jit
 def train_epoch(
     carry: tuple[CustomTrainState, ExplorationState],
@@ -1014,6 +974,8 @@ def train_epoch(
         length=num_steps_per_env,
     )
 
+    # TODO: Allow doing more than one update per sample.
+
     # Shuffle and reshape into (minibatches, num_steps, num_envs/minibatches, ...)
     shuffled_transitions_minibatches = jax.tree_util.tree_map(
         lambda x: preprocess_transition(
@@ -1021,6 +983,13 @@ def train_epoch(
         ),
         transitions,
     )
+
+    # This would usually be called the "num_epochs".
+
+    # NOTE: This keep transitions within the same environment next to one another for the RNN
+    # to be applied. I think this does backprop-through-time, but I'm not sure.
+
+    # Is that actually a good thing? Seems like the RNN
     # Perform `num_minibatches` updates
     train_state, (loss, qvals) = jax.lax.scan(
         lambda train_state, minibatch: update_network(
@@ -1179,12 +1148,12 @@ def _get_target(
 @jit
 def preprocess_transition(x: jax.Array, shuffle_rng: jax.Array, num_minibatches: Static[int]):
     # x: (num_steps, num_envs, ...)
-    return (
-        jax.random.permutation(shuffle_rng, x, axis=1)  # shuffle the transitions
-        # num_steps, num_minibatches, batch_size/num_minbatches, ...
-        .reshape(x.shape[0], num_minibatches, -1, *x.shape[2:])
-        # (num_minibatches, num_steps, batch_size/num_minbatches, ...)
-        .swapaxes(0, 1)
+    # todo: Why do we only shuffle in terms of the environments? Shouldn't we shuffle within episodes also?
+    x = jax.random.permutation(shuffle_rng, x, axis=1)  # shuffle the transitions
+    return einops.rearrange(
+        x,
+        "num_steps (num_minibatches nenvs) ... -> num_minibatches num_steps nenvs ...",
+        num_minibatches=num_minibatches,
     )
 
 
@@ -1409,7 +1378,7 @@ def main(dict_config: omegaconf.DictConfig):
         print("Distributed env:")
         rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
         print("Config:")
-        rich.print(rich.syntax.Syntax(yaml.dump(_config), lexer="yaml"))
+        rich.print(rich.syntax.Syntax(yaml.dump(dict(_config)), lexer="yaml"))
 
     alg_name = config.get("ALG_NAME", "pqn_rnn")
     env_name = config["ENV_NAME"]

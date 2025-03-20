@@ -32,23 +32,20 @@ def get_gpus_per_task(tres_per_task: str) -> int:
 class SlurmDistributedEnv:
     """Distributed training context derived from SLURM Environment variables."""
 
-    job_id: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_JOB_ID"])
-    )
-    global_rank: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_PROCID"])
-    )
-    local_rank: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_LOCALID"])
-    )
-    num_tasks: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_NTASKS"])
-    )
+    job_id: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_JOB_ID"]))
+    global_rank: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_PROCID"]))
+    local_rank: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_LOCALID"]))
+    num_tasks: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NTASKS"]))
     num_nodes: int = dataclasses.field(
         default_factory=lambda: int(os.environ["SLURM_JOB_NUM_NODES"])
     )
     ntasks_per_node: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_NTASKS_PER_NODE"])
+        default_factory=lambda: int(
+            os.environ.get(
+                "SLURM_NTASKS_PER_NODE",  # Only set if --ntasks-per-node is passed.
+                int(os.environ["SLURM_NTASKS"]) // int(os.environ["SLURM_JOB_NUM_NODES"]),
+            )
+        )
     )
     cpus_per_task: int = dataclasses.field(
         default_factory=lambda: int(os.environ["SLURM_CPUS_PER_TASK"])
@@ -57,9 +54,7 @@ class SlurmDistributedEnv:
         default_factory=lambda: get_gpus_per_task(os.environ["SLURM_TRES_PER_TASK"])
         or int(os.environ["SLURM_GPUS_ON_NODE"])
     )
-    node_index: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_NODEID"])
-    )
+    node_index: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NODEID"]))
     node_list: tuple[str, ...] = dataclasses.field(
         default_factory=lambda: tuple(os.environ["SLURM_JOB_NODELIST"].split(","))
     )

@@ -18,6 +18,9 @@ SAVE_PATH: logs/${oc.env:SLURM_JOB_ID}
 hydra:
   run:
     dir: ${SAVE_PATH}
+  sweep:
+    dir: logs/${oc.env:SLURM_ARRAY_JOB_ID}
+    subdir: ${oc.env:SLURM_ARRAY_TASK_ID}
 
 ALG_NAME: "pqn_rnn"
 TOTAL_TIMESTEPS: 1e9
