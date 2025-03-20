@@ -7,13 +7,7 @@
 #SBATCH --partition=gpubase_bynode_b1
 #SBATCH --mem=0
 #SBATCH --time=0-03:00:00
-#SBATCH --output=logs/%A/slurm-%A_%a.out
-#SBATCH --array=1-2%1   # Run in chunks of 3h each.
-
-echo ""
-echo "Job Array ID / Job ID: $SLURM_ARRAY_JOB_ID / $SLURM_JOB_ID"
-echo "This is job $SLURM_ARRAY_TASK_ID out of $SLURM_ARRAY_TASK_COUNT jobs."
-echo ""
+#SBATCH --output=logs/%j/slurm-%j.out
 
 # export http_proxy=http://squid1.tamia.ecpia.ca
 # export https_proxy=http://squid1.tamia.ecpia.ca
