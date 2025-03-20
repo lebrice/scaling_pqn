@@ -21,4 +21,4 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 # cd /tmp/scaling_pqn
 # git checkout $git_commit
 
-srun uv run --offline --frozen "$@"
+srun uv run --offline --frozen python scaling_pqn/train.py "$@"
