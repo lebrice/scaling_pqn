@@ -595,12 +595,13 @@ def train(
         # checkpointer = ocp.StandardCheckpointer()
         if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
             checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))
+            checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))  # type: ignore
             return initial_runner_state
 
         _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
         runner_state = checkpoint_manager.restore(
-            checkpoint_manager.latest_step(), args=ocp.args.StandardRestore(_shapes_dtypes)
+            checkpoint_manager.latest_step(),
+            args=ocp.args.StandardRestore(_shapes_dtypes),  # type: ignore
         )
         assert isinstance(runner_state, RunnerState)
         return runner_state
@@ -634,7 +635,7 @@ def train(
     for epoch in pbar:
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
             (train_state, exploration_state, rngs),
-            epoch,
+            epoch,  # type: ignore (jit converts int to jax.Array)
         )
         wandb.log(train_metrics, step=train_state.timesteps)
         # logger.info(f"Epoch {epoch}: {metrics_str}")
@@ -646,7 +647,7 @@ def train(
         checkpoint_manager.save(
             epoch,
             args=ocp.args.StandardSave(
-                RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
+                RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
             ),
         )
         # Disabling this for now to just measure the training throughput.
