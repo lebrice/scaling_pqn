@@ -8,5 +8,4 @@ if [[ ! -z $git_status ]]; then
 fi;
 
 git_commit=`git rev-parse HEAD`
-job=`sbatch --parsable "$@"`
-echo "Launched job $job_id"
+sbatch --parsable "$@"
