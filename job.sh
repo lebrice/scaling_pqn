@@ -7,6 +7,7 @@
 #SBATCH --partition=gpubase_bynode_b1
 #SBATCH --mem-per-gpu=12G
 #SBATCH --time=0-03:00:00
+#SBATCH --output=logs/%A/slurm-%A_%a.out
 #SBATCH --array=1-2%1   # Run in chunks of 3h each.
 
 echo ""

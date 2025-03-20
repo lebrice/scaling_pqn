@@ -1408,7 +1408,7 @@ def main(dict_config: omegaconf.DictConfig):
         print("Distributed env:")
         rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
         print("Config:")
-        rich.print(rich.syntax.Syntax(yaml.dump(config), lexer="yaml"))
+        rich.print(rich.syntax.Syntax(yaml.dump(_config), lexer="yaml"))
 
     alg_name = config.get("ALG_NAME", "pqn_rnn")
     env_name = config["ENV_NAME"]
