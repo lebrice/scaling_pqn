@@ -329,6 +329,13 @@ def get_distributed_train_epoch_fn(
     env_params: Static[EnvParams],
     eps_scheduler: Static[optax.Schedule],
 ):
+    num_steps_per_env: int = config["NUM_STEPS"]
+    num_envs: int = config["NUM_ENVS"]
+    num_minibatches: int = config["NUM_MINIBATCHES"]
+    gamma: float = config["GAMMA"]
+    lambda_: float = config["LAMBDA"]
+    reward_scaling_coefficient: float = config["REW_SCALE"]
+
     @functools.partial(
         shard_map,
         mesh=mesh,
@@ -357,8 +364,6 @@ def get_distributed_train_epoch_fn(
         train_state, exploration_state, rng = carry
         assert rng.shape == (1,)  # shard_map does this.
         rng = rng[0]
-        num_steps_per_env: int = config["NUM_STEPS"]
-        num_envs: int = config["NUM_ENVS"]
 
         rng, actor_rng, env_rng = jax.random.split(rng, 3)
         (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
@@ -369,13 +374,13 @@ def get_distributed_train_epoch_fn(
             num_envs=num_envs,
             num_steps_per_env=num_steps_per_env,
             network=network,
-            num_minibatches=config["NUM_MINIBATCHES"],
-            gamma=config["GAMMA"],
-            lambda_=config["LAMBDA"],
+            num_minibatches=num_minibatches,
+            gamma=gamma,
+            lambda_=lambda_,
             env=env,
             env_params=env_params,
             eps_scheduler=eps_scheduler,
-            reward_scaling_coefficient=config["REW_SCALE"],
+            reward_scaling_coefficient=reward_scaling_coefficient,
         )
         returned_episode = infos["returned_episode"]
         assert isinstance(returned_episode, jax.Array)
@@ -410,7 +415,7 @@ def get_distributed_train_epoch_fn(
         # TODO: Figure out why this isn't already the case
         new_train_state = dataclasses.replace(
             new_train_state,
-            timesteps=train_state.timesteps + config["NUM_STEPS"] * num_envs * jax.device_count(),
+            timesteps=train_state.timesteps + num_steps_per_env * num_envs * jax.device_count(),
         )
 
         rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
@@ -498,8 +503,6 @@ def train(
     # TODO: Change this into a scan that tests once every `some_fn_of(config["TEST_INTERVAL"])`
     # updates instead.
 
-    # Playing around with `pmap` / `pmean`.
-
     # TRAINING LOOP
     # todo: potentially resume this by loading this initial state from a file.
 
@@ -574,6 +577,7 @@ def train(
             )
         ocp.test_utils.erase_and_create_empty(default_checkpoint_dir)
         checkpoint_dir = default_checkpoint_dir
+    checkpoint_dir = checkpoint_dir.resolve()
 
     options = ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=10)
     checkpoint_manager = ocp.CheckpointManager(
@@ -603,19 +607,19 @@ def train(
 
     runner_state = resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
     # config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
-    from clu import metric_writers
+    # from clu import metric_writers
 
     # Handy shortcut to create create async logging/tensorboard writer.
-    writer = metric_writers.create_default_writer(checkpoint_dir)
-    from clu import periodic_actions
+    # writer = metric_writers.create_default_writer(checkpoint_dir)
+    # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
+    # from clu import periodic_actions
 
-    total_steps = 100
     hooks = [
         # Outputs progress via metric writer (in this case logs & TensorBoard).
-        periodic_actions.ReportProgress(
-            num_train_steps=total_steps, every_steps=10, writer=writer
-        ),
-        periodic_actions.Profile(logdir=checkpoint_dir),
+        # periodic_actions.ReportProgress(
+        #     num_train_steps=total_steps, every_steps=10, writer=writer
+        # ),
+        # periodic_actions.Profile(logdir=checkpoint_dir),
     ]
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     train_metrics = {}
@@ -1349,7 +1353,7 @@ def load_params(filename: str | os.PathLike) -> dict:
 
 def setup_logging(local_rank: int, num_processes: int, verbose: int):
     logging.basicConfig(
-        level=logging.INFO,
+        level=logging.WARNING,
         # Add the [{local_rank}/{num_processes}] prefix to log messages
         format=(
             (f"[{local_rank + 1}/{num_processes}] " if num_processes > 1 else "") + "%(message)s"
@@ -1373,9 +1377,14 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
 
 
 @hydra.main(version_base=None, config_path="./configs", config_name="scaled")
-def main(config: Config):
+def main(dict_config: omegaconf.DictConfig):
+    _config = OmegaConf.to_container(dict_config, resolve=True)
+    assert isinstance(_config, dict)
+    _config = FrozenDict(_config)
+    config: Config = typing.cast(Config, _config)
+
     dist_env = SlurmDistributedEnv()
-    setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 2))
+    setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 1))
     task_gpus = list(range(dist_env.gpus_per_task))
     # If we didn't use srun and used more than one task per node
     # (e.g. one task per GPU, we would use this):
@@ -1395,13 +1404,11 @@ def main(config: Config):
         CraftaxSymbolicEnvNoAutoReset,
     )
 
-    _config = OmegaConf.to_container(config)
-    assert isinstance(_config, dict)
     if dist_env.global_rank == 0:
         print("Distributed env:")
         rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
         print("Config:")
-        rich.print(rich.syntax.Syntax(yaml.dump(_config), lexer="yaml"))
+        rich.print(rich.syntax.Syntax(yaml.dump(config), lexer="yaml"))
 
     alg_name = config.get("ALG_NAME", "pqn_rnn")
     env_name = config["ENV_NAME"]
@@ -1489,6 +1496,10 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
     _config: Config = copy.deepcopy(config)
     alg_name = config.get("ALG_NAME", "pqn_rnn")
     env_name = config["ENV_NAME"]
+    effective_num_envs = config["NUM_ENVS"] * jax.device_count()
+    # steps per environment in each update
+    effective_batch_size = effective_num_envs * config["NUM_STEPS"]
+
     _run = wandb.init(
         entity=_config["ENTITY"],
         project=_config["PROJECT"],
@@ -1505,9 +1516,12 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
         config=dict(
             **{k: v for k, v in _config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
             dist_env=dataclasses.asdict(dist_env),
+            effective_num_envs=effective_num_envs,
+            effective_batch_size=effective_batch_size,
         ),
+        settings=wandb.Settings(code_dir="."),
+        save_code=True,
     )
-    wandb.config.update({"effective_num_envs": config["NUM_ENVS"] * jax.device_count()})
 
 
 if __name__ == "__main__":

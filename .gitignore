@@ -175,3 +175,5 @@ cython_debug/
 scaling_pqn/.schemas
 outputs
 wandb
+slurm-*.out
+logs

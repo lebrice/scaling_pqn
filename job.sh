@@ -5,8 +5,14 @@
 #SBATCH --gpus-per-task=4
 #SBATCH --cpus-per-task=48
 #SBATCH --partition=gpubase_bynode_b1
-#SBATCH --mem=0
-#SBATCH --time=0-01:00:00
+#SBATCH --mem-per-gpu=12G
+#SBATCH --time=0-03:00:00
+#SBATCH --array=1-2%1   # Run in chunks of 3h each.
+
+echo ""
+echo "Job Array ID / Job ID: $SLURM_ARRAY_JOB_ID / $SLURM_JOB_ID"
+echo "This is job $SLURM_ARRAY_TASK_ID out of $SLURM_ARRAY_TASK_COUNT jobs."
+echo ""
 
 # export http_proxy=http://squid1.tamia.ecpia.ca
 # export https_proxy=http://squid1.tamia.ecpia.ca
