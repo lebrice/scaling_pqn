@@ -434,13 +434,6 @@ def get_distributed_train_epoch_fn(
     return distributed_train_epoch
 
 
-# todo: look into using CLU from google maybe?
-# Handy shortcut to create create async logging/tensorboard writer.
-# writer = metric_writers.create_default_writer("logs")
-# for step in range(10):
-#   writer.write_scalars(step, dict(loss=0.9**step))
-
-
 # @jit  # called once per node?
 def train(
     rng: chex.PRNGKey,  # global base rng (same on all nodes and tasks).
@@ -630,7 +623,7 @@ def train(
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     train_metrics = {}
     pbar = tqdm.tqdm(
-        range(current_epoch, num_epochs),
+        jnp.arange(current_epoch, num_epochs),
         desc="Training",
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
         unit_scale=env_steps_per_loop_iteration,
@@ -640,8 +633,10 @@ def train(
     for epoch in pbar:
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
             (train_state, exploration_state, rngs),
-            epoch,  # type: ignore (jit converts int to jax.Array)
+            epoch,
         )
+        # this sucks.
+        # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
         wandb.log(train_metrics, step=train_state.timesteps)
         # logger.info(f"Epoch {epoch}: {metrics_str}")
         pbar.set_postfix(metrics_str(train_metrics))
@@ -650,7 +645,7 @@ def train(
             hook(epoch)
 
         checkpoint_manager.save(
-            epoch,
+            epoch.item(),
             args=ocp.args.StandardSave(
                 RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
             ),
