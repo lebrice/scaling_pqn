@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+import difflib
 import functools
 import logging
 import os
@@ -51,6 +52,7 @@ import orbax.checkpoint as obc  # noqa
 import orbax.checkpoint as ocp
 import rich.logging
 import rich.syntax
+import rich.text
 import tqdm
 import yaml
 from craftax.craftax_env import make_craftax_env_from_name
@@ -62,6 +64,7 @@ from jax.experimental.shard_map import AxisName, Specs, shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jax_tqdm import scan_tqdm
 from omegaconf import OmegaConf
+from rich import print
 from safetensors.flax import load_file, save_file
 from typing_extensions import NotRequired
 from xtils.jitpp import Static, jit
@@ -172,6 +175,12 @@ class RunnerState(NamedTuple):
     rng: chex.PRNGKey
 
 
+# @flax.struct.dataclass  # <-- required for JAX transformations
+# class MyMetrics(clu.metrics.Collection):
+#     td_loss: clu.metrics.Average.from_output("td_loss")
+#     # accuracy: clu.metrics.Accuracy
+
+
 class Results(TypedDict):
     runner_state: RunnerState
     train_metrics: dict[str, jax.Array]
@@ -209,7 +218,7 @@ class Config(TypedDict):
     PROJECT: str
     WANDB_MODE: Literal["disabled", "online", "offline"]
     ALG_NAME: str
-    SAVE_PATH: NotRequired[str]
+    SAVE_PATH: str
     WANDB_LOG_ALL_SEEDS: NotRequired[bool]
     HYP_TUNE: bool
 
@@ -464,11 +473,11 @@ def train(
         test_env = BatchEnvWrapper(log_env, num_envs=test_num_envs)
 
     env_steps_per_loop_iteration = config["NUM_STEPS"] * num_envs * jax.device_count()
-
+    total_timesteps = int(config["TOTAL_TIMESTEPS"])
     total_timesteps_decay = int(config["TOTAL_TIMESTEPS_DECAY"])
 
     # todo: this is weird, fix this later where the schedulers are used.
-    num_epochs = int(config["TOTAL_TIMESTEPS"] / env_steps_per_loop_iteration)
+    num_epochs = int(total_timesteps / env_steps_per_loop_iteration)
     num_updates_decay = int(config["TOTAL_TIMESTEPS_DECAY"] / env_steps_per_loop_iteration)
     assert config["EPS_DECAY"] * num_updates_decay > 0
 
@@ -569,6 +578,7 @@ def train(
     # Give a different rng key for each device.
     rngs = jax.random.split(rng, jax.device_count())
     runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
+
     if checkpoint_dir is None:
         default_checkpoint_dir = Path("logs/default").resolve()
         print(f"Using a default checkpoint dir of {default_checkpoint_dir}")
@@ -580,48 +590,42 @@ def train(
         checkpoint_dir = default_checkpoint_dir
     checkpoint_dir = checkpoint_dir.resolve()
 
-    options = ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=10)
+    options = ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=100)
     checkpoint_manager = ocp.CheckpointManager(
         checkpoint_dir,
         options=options,
         # item_names=RunnerState._fields,
         # checkpointers=ocp.StandardCheckpointer(),
     )
-
-    def resume_if_checkpoint_exists(
-        checkpoint_dir: Path,
-        checkpoint_manager: ocp.CheckpointManager,
-        initial_runner_state: RunnerState,
-    ) -> RunnerState:
-        # checkpointer = ocp.StandardCheckpointer()
-        if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))  # type: ignore
-            return initial_runner_state
-
-        _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
-        runner_state = checkpoint_manager.restore(
-            checkpoint_manager.latest_step(),
-            args=ocp.args.StandardRestore(_shapes_dtypes),  # type: ignore
-        )
-        assert isinstance(runner_state, RunnerState)
-        return runner_state
-
-    runner_state = resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
+    # TODO: resuming doesn't actually currently work!
+    # runner_state = resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
     # config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
     # from clu import metric_writers
 
     # Handy shortcut to create create async logging/tensorboard writer.
-    # writer = metric_writers.create_default_writer(checkpoint_dir)
     # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
-    # from clu import periodic_actions
+
+    def evaluate(train_state: CustomTrainState, val_rng: jax.Array) -> dict[str, jax.Array]:
+        actor_keys = jax.random.split(val_rng, jax.device_count())
+        env_key = val_rng
+        val_metrics = distributed_test_fn(train_state, env_key, actor_keys)
+        val_metrics = {f"val/{k}": v for k, v in val_metrics.items()}
+        jax.debug.callback(wandb.log, val_metrics, step=train_state.timesteps)
+        return val_metrics
+
+    import clu
+    import clu.metric_writers
+    from clu import periodic_actions
+
+    metric_writer = clu.metric_writers.create_default_writer(checkpoint_dir)
 
     hooks = [
         # Outputs progress via metric writer (in this case logs & TensorBoard).
-        # periodic_actions.ReportProgress(
-        #     num_train_steps=total_steps, every_steps=10, writer=writer
-        # ),
-        # periodic_actions.Profile(logdir=checkpoint_dir),
+        periodic_actions.ReportProgress(
+            num_train_steps=total_timesteps, every_secs=60, writer=metric_writer
+        ),
+        periodic_actions.ProfileAllHosts(logdir=str(checkpoint_dir)),
+        # periodic_actions.
     ]
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     train_metrics = {}
@@ -684,6 +688,25 @@ def train(
         train_metrics=train_metrics,
         test_metrics=test_metrics,
     )
+
+
+def resume_if_checkpoint_exists(
+    checkpoint_dir: Path,
+    checkpoint_manager: ocp.CheckpointManager,
+    initial_runner_state: RunnerState,
+) -> RunnerState:
+    if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))  # type: ignore
+        return initial_runner_state
+
+    _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
+    runner_state = checkpoint_manager.restore(
+        checkpoint_manager.latest_step(),
+        # args=ocp.args.StandardRestore(_shapes_dtypes),  # type: ignore
+    )
+    assert isinstance(runner_state, RunnerState)
+    return runner_state
 
 
 def metrics_str(metrics: dict[str, jax.Array]):
@@ -1348,10 +1371,44 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
 
 @hydra.main(version_base=None, config_path="./configs", config_name="scaled")
 def main(dict_config: omegaconf.DictConfig):
-    _config = OmegaConf.to_container(dict_config, resolve=True)
-    assert isinstance(_config, dict)
-    _config = FrozenDict(_config)
+    # import tensorflow as eurk_tensorflow
+
+    # eurk_tensorflow.config.experimental.set_visible_devices([], "GPU")
+    _config_dict = OmegaConf.to_container(dict_config, resolve=True)
+    assert isinstance(_config_dict, dict)
+    _config = FrozenDict(_config_dict)
     config: Config = typing.cast(Config, _config)
+
+    save_path = Path(config["SAVE_PATH"])
+    if (config_file := save_path / "config.yaml").exists():
+        print("Ignoring current config, realoading config from SAVE_PATH.")
+        previous_config_dict = yaml.safe_load(config_file.read_text())
+        assert isinstance(previous_config_dict, dict)
+        if previous_config_dict != config:
+            # Display the differences between the configs
+            print("Warning: the config differs from the previous run!")
+            diff_lines = list(
+                difflib.unified_diff(
+                    yaml.dump(dict(sorted(previous_config_dict.items())), indent=2).splitlines(
+                        True
+                    ),
+                    yaml.dump(dict(sorted(_config.items())), indent=2).splitlines(True),
+                )
+            )
+            for line in diff_lines[2:]:
+                if line.startswith("-"):
+                    print(f"[red]{line}[/red]", end="")
+                elif line.startswith("+"):
+                    print(f"[green]{line}[/green]", end="")
+                else:
+                    print(line, end="")
+            print(
+                rich.syntax.Syntax(
+                    " ".join(difflib.ndiff(yaml.dump(previous_config_dict), yaml.dump(config))),
+                    lexer="diff",
+                )
+            )
+            config = typing.cast(Config, FrozenDict(previous_config_dict))
 
     dist_env = SlurmDistributedEnv()
     setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 1))
@@ -1367,7 +1424,7 @@ def main(dict_config: omegaconf.DictConfig):
     # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
     # doesn't quite work in Jax.
     jax_distributed_initialize(local_device_ids=task_gpus)
-
+    print("Starting.")
     # Note: the import needs to be done here, because it loads textures and such using jax.
     from craftax.craftax.envs.craftax_symbolic_env import (
         CraftaxSymbolicEnv,

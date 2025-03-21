@@ -6,7 +6,6 @@ readme = "README.md"
 requires-python = ">=3.10, <=3.12"
 dependencies = [
     "chex>=0.1.86",
-    "clu>=0.0.12",
     "craftax>=1.4.5",
     "einops>=0.8.1",
     "flax>=0.10.4",
@@ -23,6 +22,11 @@ dependencies = [
     "typeguard==4.1.5",
     "wandb>=0.19.7",
     "xtils>=0.1.0",
+    "jax[cuda12]>=0.5.2",
+    "tensorboard>=2.19.0",
+    "distrax>=0.1.5",
+    "tensorflow>=2.19.0",
+    "clu>=0.0.12",
 ]
 
 [project.optional-dependencies]
