@@ -75,7 +75,7 @@ from scaling_pqn.craftax_wrappers import (
     LogWrapper,
     OptimisticResetVecEnvWrapper,
 )
-from scaling_pqn.network import RNNQNetwork
+from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 
 if typing.TYPE_CHECKING:
@@ -525,7 +525,7 @@ def train(
     # (just the initial obs and env_state)
     exploration_state = shard_map(
         lambda rng: ExplorationState.init(
-            rng[0],
+            rng[0],  # Each device gets a different key of shape (1,) so we need to unpack it.
             env=env,
             env_params=env_params,
             network=network,
@@ -595,9 +595,6 @@ def train(
     # config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
     # from clu import metric_writers
 
-    # Handy shortcut to create create async logging/tensorboard writer.
-    # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
-
     def evaluate(train_state: CustomTrainState, val_rng: jax.Array) -> dict[str, jax.Array]:
         actor_keys = jax.random.split(val_rng, jax.device_count())
         env_key = val_rng
@@ -610,6 +607,8 @@ def train(
     import clu.metric_writers
     from clu import periodic_actions
 
+    # Handy shortcut to create create async logging/tensorboard writer.
+    # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
     metric_writer = clu.metric_writers.create_default_writer(checkpoint_dir)
 
     hooks = [
@@ -623,7 +622,7 @@ def train(
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     train_metrics = {}
     pbar = tqdm.tqdm(
-        jnp.arange(current_epoch, num_epochs),
+        range(current_epoch, num_epochs),
         desc="Training",
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
         unit_scale=env_steps_per_loop_iteration,
@@ -633,7 +632,7 @@ def train(
     for epoch in pbar:
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
             (train_state, exploration_state, rngs),
-            epoch,
+            jnp.asarray(epoch),
         )
         # this sucks.
         # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
@@ -645,21 +644,11 @@ def train(
             hook(epoch)
 
         checkpoint_manager.save(
-            epoch.item(),
+            epoch,
             args=ocp.args.StandardSave(
                 RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
             ),
         )
-        # Disabling this for now to just measure the training throughput.
-        # if epoch > 0 and epoch % 10 == 0:
-        #     val_rng = rng
-        #     actor_keys = jax.random.split(val_rng, jax.device_count())
-        #     env_key = val_rng
-        #     val_metrics = distributed_test_fn(train_state, env_key, actor_keys)
-        #     val_metrics = {f"val/{k}": v for k, v in val_metrics.items()}
-        #     # logger.info(f"Val Metrics: {test_metrics}")
-        #     pbar.set_postfix(metrics_str(val_metrics))
-        #     wandb.log(val_metrics, step=train_state.timesteps)
 
     checkpoint_manager.wait_until_finished()
     # todo: should have a `test_rng` that is clearly separated from `rng`.
