@@ -2,6 +2,8 @@ defaults:
   - baseline
   - _self_
 NUM_ENVS: 3072
+NUM_STEPS: 128
+NUM_MINIBATCHES: 12
 lr_scaler:
   _target_: scaling_pqn.lr_scaling.linear
   _partial_: True

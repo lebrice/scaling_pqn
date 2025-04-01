@@ -12,7 +12,6 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
-import difflib
 import functools
 import logging
 import os
@@ -25,7 +24,6 @@ from functools import partial
 from pathlib import Path
 from typing import (
     Any,
-    Concatenate,
     Literal,
     NamedTuple,
     ParamSpec,
@@ -34,6 +32,9 @@ from typing import (
 )
 
 import chex
+
+# import clu
+# import clu.metric_writers
 import einops
 import flax.jax_utils
 import flax.struct
@@ -60,7 +61,7 @@ from flax.core.frozen_dict import FrozenDict
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src.distributed import initialize as jax_distributed_initialize
-from jax.experimental.shard_map import AxisName, Specs, shard_map
+from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jax_tqdm import scan_tqdm
 from omegaconf import OmegaConf
@@ -233,30 +234,121 @@ class Config(TypedDict):
     TEST_NUM_STEPS: int
 
 
-def p_shard_map(
-    in_specs: Specs,
-    out_specs: Specs,
-    check_rep: bool = True,
-    auto: frozenset[AxisName] = frozenset(),
-) -> Callable[[Callable[P, OutT]], Callable[Concatenate[Mesh, P], OutT]]:
-    """Allows decorating a function to be used with shard_map, but passing the mesh as an argument."""
+@hydra.main(version_base=None, config_path="./configs", config_name="baseline")
+def main(dict_config: omegaconf.DictConfig):
+    _config_dict = OmegaConf.to_container(dict_config, resolve=True)
+    assert isinstance(_config_dict, dict)
+    _config = FrozenDict(_config_dict)
+    config: Config = typing.cast(Config, _config)
 
-    def _wrapped(function: Callable[P, OutT]):
-        @functools.wraps(function)
-        def _wrapper(mesh: Mesh, *args: P.args, **kwargs: P.kwargs) -> OutT:
-            shard_mapped_fn = shard_map(
-                function,
-                mesh=mesh,
-                in_specs=in_specs,
-                out_specs=out_specs,
-                check_rep=check_rep,
-                auto=auto,
+    save_path = Path(config["SAVE_PATH"])
+    dist_env = SlurmDistributedEnv()
+    setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 1))
+    task_gpus = list(range(dist_env.gpus_per_task))
+    # If we didn't use srun and used more than one task per node
+    # (e.g. one task per GPU, we would use this):
+    # task_gpus = list(
+    #     range(
+    #         dist_env.local_rank * dist_env.gpus_per_task,
+    #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
+    #     )
+    # )
+    # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
+    # doesn't quite work in Jax.
+    jax_distributed_initialize(local_device_ids=task_gpus)
+    print("Starting.")
+    # Note: the import needs to be done here, because it loads textures and such using jax.
+    from craftax.craftax.envs.craftax_symbolic_env import (
+        CraftaxSymbolicEnv,
+        CraftaxSymbolicEnvNoAutoReset,
+    )
+
+    if dist_env.global_rank == 0:
+        print("Distributed env:")
+        rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
+        print("Config:")
+        rich.print(rich.syntax.Syntax(yaml.dump(dict(_config)), lexer="yaml"))
+
+    alg_name = config.get("ALG_NAME", "pqn_rnn")
+    env_name = config["ENV_NAME"]
+
+    logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
+
+    wandb_init(dist_env, config)
+
+    rng = jax.random.key(config["SEED"])
+
+    # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
+    # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
+
+    # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
+    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config["NUM_MINIBATCHES"] == 0, (
+        "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+    )
+
+    # todo: Would like to remove this "optimistic resets" wrapper, since it would make the code much simpler
+    # and give us explicit control over the vmapping of step/reset.
+    base_env = make_craftax_env_from_name(
+        config["ENV_NAME"], auto_reset=not config["USE_OPTIMISTIC_RESETS"]
+    )
+    assert isinstance(base_env, CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset)
+    env_params = base_env.default_params
+
+    # TODO: Disabling multiple seeds for now, to make it simpler to learn how to distribute
+    # this across devices.
+    # num_seeds = config["NUM_SEEDS"]
+    # rngs = jax.random.split(rng, num_seeds)
+    # train_fn = jax.jit(jax.vmap(train_fn, axis_name="seeds")).lower(rngs).compile()
+
+    _start = time.time()
+    outs: Results = jax.block_until_ready(
+        train(
+            rng,
+            config=FrozenDict(config),  # type: ignore
+            base_env=base_env,
+            env_params=env_params,
+        )
+    )
+    time_taken = time.time() - _start
+    logger.info(f"Took {time_taken} seconds to complete.")
+    n_steps_done = outs["runner_state"].train_state.timesteps
+    logger.info(
+        f"{n_steps_done} env steps were done ({n_steps_done / time_taken:.3f} steps/s overall, including time to JIT.)"
+    )
+
+    # logger.info(jax.tree.map(jnp.shape, outs["metrics"]))
+    # logger.info(outs["metrics"])
+
+    print(
+        *[
+            f"{k}: {v}"
+            for k, v in outs["train_metrics"].items()
+            if not k.startswith("Achievements")
+        ],
+        sep="\n",
+    )
+
+    # mean_metrics = jax.lax.pmean(outs["metrics"], ("x", "y"))
+    # print(jax.tree.map(jnp.shape, mean_metrics))
+
+    if (save_path := config.get("SAVE_PATH")) is not None:
+        model_state = outs["runner_state"][0]
+        save_dir = os.path.join(save_path, env_name)
+        os.makedirs(save_dir, exist_ok=True)
+        OmegaConf.save(
+            config,
+            os.path.join(save_dir, f"{alg_name}_{env_name}_seed{config['SEED']}_config.yaml"),
+        )
+
+        for i, rng in enumerate([rng]):
+            params = jax.tree.map(lambda x: x[i], model_state.params)
+            save_path = os.path.join(
+                save_dir,
+                f"{alg_name}_{env_name}_seed{config['SEED']}_vmap{i}.safetensors",
             )
-            return shard_mapped_fn(*args, **kwargs)
+            save_params(params, save_path)
 
-        return _wrapper
-
-    return _wrapped
+    jax.distributed.shutdown()
 
 
 def scan_with_progress[
@@ -294,6 +386,7 @@ def get_distributed_testing_fn(
     # so that at least an episode is done per device, or something similar?
     test_steps_per_device = total_test_steps // mesh.devices.size
 
+    @jit
     @functools.partial(
         jax.experimental.shard_map.shard_map,
         mesh=mesh,
@@ -333,19 +426,18 @@ replicated = PartitionSpec()
 
 def get_distributed_train_epoch_fn(
     mesh: Static[Mesh],
-    config: Static[Config],
     env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
     network: Static[RNNQNetwork],
     env_params: Static[EnvParams],
     eps_scheduler: Static[optax.Schedule],
+    num_steps_per_env: Static[int],
+    num_envs: Static[int],
+    num_minibatches: Static[int],
+    gamma: Static[float],
+    lambda_: Static[float],
+    reward_scaling_coefficient: Static[float],
 ):
-    num_steps_per_env: int = config["NUM_STEPS"]
-    num_envs: int = config["NUM_ENVS"]
-    num_minibatches: int = config["NUM_MINIBATCHES"]
-    gamma: float = config["GAMMA"]
-    lambda_: float = config["LAMBDA"]
-    reward_scaling_coefficient: float = config["REW_SCALE"]
-
+    @jit
     @functools.partial(
         shard_map,
         mesh=mesh,
@@ -443,6 +535,7 @@ def train(
 ) -> Results:
     num_envs: int = config["NUM_ENVS"]
     test_num_envs: int = config["TEST_NUM_ENVS"]
+    num_steps_per_env: int = config["NUM_STEPS"]
 
     # Purely data-parallel for now.
     mesh = jax.make_mesh((jax.device_count(),), ("batch"))
@@ -465,7 +558,7 @@ def train(
         env = BatchEnvWrapper(log_env, num_envs=num_envs)
         test_env = BatchEnvWrapper(log_env, num_envs=test_num_envs)
 
-    env_steps_per_loop_iteration = config["NUM_STEPS"] * num_envs * jax.device_count()
+    env_steps_per_loop_iteration = num_steps_per_env * num_envs * jax.device_count()
     total_timesteps = int(config["TOTAL_TIMESTEPS"])
     total_timesteps_decay = int(config["TOTAL_TIMESTEPS_DECAY"])
 
@@ -521,7 +614,7 @@ def train(
     )
     # Get the test metrics as the average of metrics on each device, with a different
     # RNG for action selection in the actor.
-    # todo: vmap / shard_map / pmap this so each gpu has a different initial exploration_state
+    # This is shard_mapped so each device has a different initial exploration_state
     # (just the initial obs and env_state)
     exploration_state = shard_map(
         lambda rng: ExplorationState.init(
@@ -549,28 +642,22 @@ def train(
 
     distributed_train_epoch = get_distributed_train_epoch_fn(
         mesh=mesh,
-        config=config,
         env=env,
         network=network,
         env_params=env_params,
         eps_scheduler=eps_scheduler,
+        num_steps_per_env=config["NUM_STEPS"],
+        num_envs=config["NUM_ENVS"],
+        num_minibatches=config["NUM_MINIBATCHES"],
+        gamma=config["GAMMA"],
+        lambda_=config["LAMBDA"],
+        reward_scaling_coefficient=config["REW_SCALE"],
     )
 
-    # dist_env = SlurmDistributedEnv()
-    # writer = clu.metric_writers.create_default_writer(
-    #     logdir=SCRATCH / "logs" / str(dist_env.job_id),
-    #     just_logging=jax.process_index() != 0,
-    # )
-    # checkpointer = ocp.Checkpointer(ocp.CompositeCheckpointHandler())
-
-    # Keeps a maximum of 3 checkpoints, and only saves every other step.
     checkpoint_dir = Path(config["SAVE_PATH"]) if "SAVE_PATH" in config else None
-
-    # 'checkpoint_name' must not already exist.
 
     # Give a different rng key for each device.
     rngs = jax.random.split(rng, jax.device_count())
-    runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
 
     if checkpoint_dir is None:
         default_checkpoint_dir = Path("logs/default").resolve()
@@ -581,46 +668,29 @@ def train(
             )
         ocp.test_utils.erase_and_create_empty(default_checkpoint_dir)
         checkpoint_dir = default_checkpoint_dir
+
     checkpoint_dir = checkpoint_dir.resolve()
-
     options = ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=100)
-    checkpoint_manager = ocp.CheckpointManager(
-        checkpoint_dir,
-        options=options,
-        # item_names=RunnerState._fields,
-        # checkpointers=ocp.StandardCheckpointer(),
-    )
+    checkpoint_manager = ocp.CheckpointManager(checkpoint_dir, options=options)
+
     # TODO: resuming doesn't actually currently work!
-    # runner_state = resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
-    # config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
-    # from clu import metric_writers
-
-    def evaluate(train_state: CustomTrainState, val_rng: jax.Array) -> dict[str, jax.Array]:
-        actor_keys = jax.random.split(val_rng, jax.device_count())
-        env_key = val_rng
-        val_metrics = distributed_test_fn(train_state, env_key, actor_keys)
-        val_metrics = {f"val/{k}": v for k, v in val_metrics.items()}
-        jax.debug.callback(wandb.log, val_metrics, step=train_state.timesteps)
-        return val_metrics
-
-    import clu
-    import clu.metric_writers
-    from clu import periodic_actions
+    runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
+    runner_state = _resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
+    config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
 
     # Handy shortcut to create create async logging/tensorboard writer.
     # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
-    metric_writer = clu.metric_writers.create_default_writer(checkpoint_dir)
+    # metric_writer = clu.metric_writers.create_default_writer(checkpoint_dir)
 
     hooks = [
         # Outputs progress via metric writer (in this case logs & TensorBoard).
-        periodic_actions.ReportProgress(
-            num_train_steps=total_timesteps, every_secs=60, writer=metric_writer
-        ),
-        periodic_actions.ProfileAllHosts(logdir=str(checkpoint_dir)),
+        # periodic_actions.ReportProgress(
+        #     num_train_steps=total_timesteps, every_secs=60, writer=metric_writer
+        # ),
+        # periodic_actions.ProfileAllHosts(logdir=str(checkpoint_dir)),
         # periodic_actions.
     ]
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
-    train_metrics = {}
     pbar = tqdm.tqdm(
         range(current_epoch, num_epochs),
         desc="Training",
@@ -629,15 +699,15 @@ def train(
         unit="Environment steps",
     )
 
+    train_metrics = {}
     for epoch in pbar:
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
             (train_state, exploration_state, rngs),
             jnp.asarray(epoch),
         )
-        # this sucks.
+
         # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
         wandb.log(train_metrics, step=train_state.timesteps)
-        # logger.info(f"Epoch {epoch}: {metrics_str}")
         pbar.set_postfix(metrics_str(train_metrics))
 
         for hook in hooks:
@@ -648,7 +718,29 @@ def train(
             args=ocp.args.StandardSave(
                 RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
             ),
+            metrics=train_metrics,
         )
+
+    checkpoint_manager.save(
+        num_epochs,
+        args=ocp.args.StandardSave(
+            RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
+        ),
+        metrics=train_metrics,
+        force=True,
+    )
+
+    # (train_state, exploration_state, rngs), metrics = scan_with_progress(
+    #     distributed_train_epoch,
+    #     init=(train_state, exploration_state, rngs),
+    #     xs=jnp.arange(current_epoch, num_epochs),
+    #     length=num_epochs - current_epoch,
+    #     desc="Training...",
+    #     # desc="Training",
+    #     disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+    #     unit_scale=env_steps_per_loop_iteration,
+    #     unit="Environment steps",
+    # )
 
     checkpoint_manager.wait_until_finished()
     # todo: should have a `test_rng` that is clearly separated from `rng`.
@@ -659,14 +751,6 @@ def train(
     logger.info(f"Test Metrics: {test_metrics}")
     wandb.log({f"test/{k}": v for k, v in test_metrics.items()}, step=train_state.timesteps)
 
-    # runner_state, metrics = jax.lax.scan(
-    #     jax.jit(train_epoch),
-    #     init=runner_state,
-    #     xs=jnp.arange(current_update, num_updates),
-    #     length=num_updates - current_update,
-    #     # desc="Training...",
-    # )
-
     return Results(
         runner_state=RunnerState(train_state, exploration_state, rngs),
         train_metrics=train_metrics,
@@ -674,7 +758,20 @@ def train(
     )
 
 
-def resume_if_checkpoint_exists(
+def _evaluate(
+    train_state: CustomTrainState,
+    val_rng: jax.Array,
+    distributed_test_fn: Callable[[CustomTrainState, jax.Array, jax.Array], dict[str, jax.Array]],
+) -> dict[str, jax.Array]:
+    actor_keys = jax.random.split(val_rng, jax.device_count())
+    env_key = val_rng
+    val_metrics = distributed_test_fn(train_state, env_key, actor_keys)
+    val_metrics = {f"val/{k}": v for k, v in val_metrics.items()}
+    jax.debug.callback(wandb.log, val_metrics, step=train_state.timesteps)
+    return val_metrics
+
+
+def _resume_if_checkpoint_exists(
     checkpoint_dir: Path,
     checkpoint_manager: ocp.CheckpointManager,
     initial_runner_state: RunnerState,
@@ -694,7 +791,10 @@ def resume_if_checkpoint_exists(
 
 
 def metrics_str(metrics: dict[str, jax.Array]):
-    return {k: v.item() for k, v in metrics.items() if not k.startswith("Achievements") or v != 0}
+    filtered = {
+        k: v.item() for k, v in metrics.items() if not k.startswith("Achievements") or v != 0
+    }
+    return {k: v for k, v in sorted(filtered.items(), key=lambda item: "return" not in item[0])}
 
 
 class Metrics(TypedDict):
@@ -756,7 +856,6 @@ def random_step(
     train_state: CustomTrainState,
     env: Static[BatchEnvWrapper],
     env_params: Static[EnvParams],
-    num_envs: Static[int],
     reward_scaling_factor: float = 1.0,
 ):
     expl_state, rng = carry
@@ -778,9 +877,9 @@ def random_step(
     )  # (num_envs, hidden_size), (1, num_envs, num_actions)
     assert isinstance(q_vals, jax.Array)
     q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
-    _rngs = jax.random.split(rng_a, num_envs)
-    eps = jnp.full(num_envs, 1.0)  # random actions
-    new_action = jax.vmap(eps_greedy_exploration, axis_name="envs")(_rngs, q_vals, eps)
+    # _rngs = jax.random.split(rng_a, num_envs)
+    new_action = jax.random.randint(rng_a, shape=q_vals.shape, minval=0, maxval=q_vals.shape[-1])
+    # new_action = jax.vmap(eps_greedy_exploration, axis_name="envs")(_rngs, q_vals, eps)
     new_obs, new_env_state, reward, new_done, info = env.step(
         rng_s, env_state, new_action, env_params
     )
@@ -1351,156 +1450,6 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     logging.getLogger("jax").setLevel(
         logging.DEBUG if verbose == 3 else logging.INFO if verbose == 2 else logging.WARNING
     )
-
-
-@hydra.main(version_base=None, config_path="./configs", config_name="scaled")
-def main(dict_config: omegaconf.DictConfig):
-    # import tensorflow as eurk_tensorflow
-
-    # eurk_tensorflow.config.experimental.set_visible_devices([], "GPU")
-    _config_dict = OmegaConf.to_container(dict_config, resolve=True)
-    assert isinstance(_config_dict, dict)
-    _config = FrozenDict(_config_dict)
-    config: Config = typing.cast(Config, _config)
-
-    save_path = Path(config["SAVE_PATH"])
-    if (config_file := save_path / "config.yaml").exists():
-        print("Ignoring current config, realoading config from SAVE_PATH.")
-        previous_config_dict = yaml.safe_load(config_file.read_text())
-        assert isinstance(previous_config_dict, dict)
-        if previous_config_dict != config:
-            # Display the differences between the configs
-            print("Warning: the config differs from the previous run!")
-            diff_lines = list(
-                difflib.unified_diff(
-                    yaml.dump(dict(sorted(previous_config_dict.items())), indent=2).splitlines(
-                        True
-                    ),
-                    yaml.dump(dict(sorted(_config.items())), indent=2).splitlines(True),
-                )
-            )
-            for line in diff_lines[2:]:
-                if line.startswith("-"):
-                    print(f"[red]{line}[/red]", end="")
-                elif line.startswith("+"):
-                    print(f"[green]{line}[/green]", end="")
-                else:
-                    print(line, end="")
-            print(
-                rich.syntax.Syntax(
-                    " ".join(difflib.ndiff(yaml.dump(previous_config_dict), yaml.dump(config))),
-                    lexer="diff",
-                )
-            )
-            config = typing.cast(Config, FrozenDict(previous_config_dict))
-
-    dist_env = SlurmDistributedEnv()
-    setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 1))
-    task_gpus = list(range(dist_env.gpus_per_task))
-    # If we didn't use srun and used more than one task per node
-    # (e.g. one task per GPU, we would use this):
-    # task_gpus = list(
-    #     range(
-    #         dist_env.local_rank * dist_env.gpus_per_task,
-    #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
-    #     )
-    # )
-    # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
-    # doesn't quite work in Jax.
-    jax_distributed_initialize(local_device_ids=task_gpus)
-    print("Starting.")
-    # Note: the import needs to be done here, because it loads textures and such using jax.
-    from craftax.craftax.envs.craftax_symbolic_env import (
-        CraftaxSymbolicEnv,
-        CraftaxSymbolicEnvNoAutoReset,
-    )
-
-    if dist_env.global_rank == 0:
-        print("Distributed env:")
-        rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
-        print("Config:")
-        rich.print(rich.syntax.Syntax(yaml.dump(dict(_config)), lexer="yaml"))
-
-    alg_name = config.get("ALG_NAME", "pqn_rnn")
-    env_name = config["ENV_NAME"]
-
-    logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
-
-    wandb_init(dist_env, config)
-
-    rng = jax.random.key(config["SEED"])
-
-    # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
-    # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
-
-    # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
-    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config["NUM_MINIBATCHES"] == 0, (
-        "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
-    )
-
-    # todo: Would like to remove this "optimistic resets" wrapper, since it would make the code much simpler
-    # and give us explicit control over the vmapping of step/reset.
-    base_env = make_craftax_env_from_name(
-        config["ENV_NAME"], auto_reset=not config["USE_OPTIMISTIC_RESETS"]
-    )
-    assert isinstance(base_env, CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset)
-    env_params = base_env.default_params
-
-    # TODO: Disabling multiple seeds for now, to make it simpler to learn how to distribute
-    # this across devices.
-    # num_seeds = config["NUM_SEEDS"]
-    # rngs = jax.random.split(rng, num_seeds)
-    # train_fn = jax.jit(jax.vmap(train_fn, axis_name="seeds")).lower(rngs).compile()
-
-    _start = time.time()
-    outs: Results = jax.block_until_ready(
-        train(
-            rng,
-            config=FrozenDict(config),  # type: ignore
-            base_env=base_env,
-            env_params=env_params,
-        )
-    )
-    time_taken = time.time() - _start
-    logger.info(f"Took {time_taken} seconds to complete.")
-    n_steps_done = outs["runner_state"].train_state.timesteps
-    logger.info(
-        f"{n_steps_done} env steps were done ({n_steps_done / time_taken:.3f} steps/s overall, including time to JIT.)"
-    )
-
-    # logger.info(jax.tree.map(jnp.shape, outs["metrics"]))
-    # logger.info(outs["metrics"])
-
-    print(
-        *[
-            f"{k}: {v}"
-            for k, v in outs["train_metrics"].items()
-            if not k.startswith("Achievements")
-        ],
-        sep="\n",
-    )
-
-    # mean_metrics = jax.lax.pmean(outs["metrics"], ("x", "y"))
-    # print(jax.tree.map(jnp.shape, mean_metrics))
-
-    if (save_path := config.get("SAVE_PATH")) is not None:
-        model_state = outs["runner_state"][0]
-        save_dir = os.path.join(save_path, env_name)
-        os.makedirs(save_dir, exist_ok=True)
-        OmegaConf.save(
-            config,
-            os.path.join(save_dir, f"{alg_name}_{env_name}_seed{config['SEED']}_config.yaml"),
-        )
-
-        for i, rng in enumerate([rng]):
-            params = jax.tree.map(lambda x: x[i], model_state.params)
-            save_path = os.path.join(
-                save_dir,
-                f"{alg_name}_{env_name}_seed{config['SEED']}_vmap{i}.safetensors",
-            )
-            save_params(params, save_path)
-
-    jax.distributed.shutdown()
 
 
 def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
