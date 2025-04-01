@@ -36,6 +36,7 @@ import chex
 # import clu
 # import clu.metric_writers
 import einops
+import flax.core.frozen_dict
 import flax.jax_utils
 import flax.struct
 import hydra
@@ -436,6 +437,7 @@ def get_distributed_train_epoch_fn(
     gamma: Static[float],
     lambda_: Static[float],
     reward_scaling_coefficient: Static[float],
+    num_epochs: Static[int],
 ):
     @jit
     @functools.partial(
@@ -482,6 +484,7 @@ def get_distributed_train_epoch_fn(
             env=env,
             env_params=env_params,
             eps_scheduler=eps_scheduler,
+            num_epochs=num_epochs,
             reward_scaling_coefficient=reward_scaling_coefficient,
         )
         returned_episode = infos["returned_episode"]
@@ -651,6 +654,7 @@ def train(
         num_minibatches=config["NUM_MINIBATCHES"],
         gamma=config["GAMMA"],
         lambda_=config["LAMBDA"],
+        num_epochs=config["NUM_EPOCHS"],
         reward_scaling_coefficient=config["REW_SCALE"],
     )
 
@@ -781,6 +785,7 @@ def _resume_if_checkpoint_exists(
     if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))  # type: ignore
+        config = flax.core.frozen_dict.unfreeze(config)
         (checkpoint_dir / "config.yaml").write_text(yaml.dump(config))
         return initial_runner_state, config
 
@@ -790,6 +795,8 @@ def _resume_if_checkpoint_exists(
         # args=ocp.args.StandardRestore(_shapes_dtypes),  # type: ignore
     )
     config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
+    config = flax.core.frozen_dict.freeze(config)
+
     assert isinstance(runner_state, dict)
     runner_state = RunnerState(
         train_state=runner_state["train_state"],
@@ -803,7 +810,7 @@ def metrics_str(metrics: dict[str, jax.Array]):
     filtered = {
         k: v.item() for k, v in metrics.items() if not k.startswith("Achievements") or v != 0
     }
-    return {k: v for k, v in sorted(filtered.items(), key=lambda item: "return" not in item[0])}
+    return {k: v for k, v in sorted(filtered.items(), key=lambda item: item[0].count("return"))}
 
 
 class Metrics(TypedDict):
@@ -1053,6 +1060,7 @@ def train_epoch(
     env_params: Static[EnvParams],
     eps_scheduler: Static[optax.Schedule],
     reward_scaling_coefficient: float,
+    num_epochs: Static[int],
 ):
     """Collects transitions in the environment than performs multiple updates with that data.
 
@@ -1061,7 +1069,6 @@ def train_epoch(
     3. Performs `num_minibatches` updates.
     """
     train_state, expl_state = carry
-
     # Keys for environment stepping and shuffling transitions from a base key + epoch
     env_base_rng = jax.random.fold_in(env_base_rng, epoch)
     env_base_rng, shuffle_transitions_key = jax.random.split(env_base_rng)
@@ -1091,6 +1098,45 @@ def train_epoch(
 
     # TODO: Allow doing more than one update per sample.
 
+    train_state, (loss, qvals) = jax.lax.scan(
+        lambda train_state, epoch: _learn_epoch(
+            train_state,
+            epoch,
+            transitions=transitions,
+            rng=env_base_rng,
+            num_minibatches=num_minibatches,
+            network=network,
+            gamma=gamma,
+            lambda_=lambda_,
+        ),
+        train_state,
+        xs=jnp.arange(num_epochs),
+        length=num_epochs,
+    )
+    return (train_state, expl_state), (loss, qvals, infos)
+
+
+@jit
+def _learn_epoch(
+    train_state: CustomTrainState,
+    epoch: jax.Array,
+    *,
+    transitions: Transition,
+    rng: chex.PRNGKey,
+    num_minibatches: Static[int],
+    network: Static[RNNQNetwork],
+    gamma: float,
+    lambda_: float,
+):
+    """Performs `num_minibatches` updates on the network.
+
+    Args:
+        train_state: The current state of the network.
+        epoch: The current epoch.
+        transitions: The transitions to use for the update.
+    """
+    shuffle_transitions_key = jax.random.fold_in(rng, epoch)
+
     # Shuffle and reshape into (minibatches, num_steps, num_envs/minibatches, ...)
     shuffled_transitions_minibatches = jax.tree_util.tree_map(
         lambda x: preprocess_transition(
@@ -1098,13 +1144,9 @@ def train_epoch(
         ),
         transitions,
     )
-
-    # This would usually be called the "num_epochs".
-
     # NOTE: This keep transitions within the same environment next to one another for the RNN
     # to be applied. I think this does backprop-through-time, but I'm not sure.
 
-    # Is that actually a good thing? Seems like the RNN
     # Perform `num_minibatches` updates
     train_state, (loss, qvals) = jax.lax.scan(
         lambda train_state, minibatch: update_network(
@@ -1120,8 +1162,7 @@ def train_epoch(
     )
     assert isinstance(loss, jax.Array)
     assert isinstance(qvals, jax.Array)
-
-    return (train_state, expl_state), (loss, qvals, infos)
+    return train_state, (loss, qvals)
 
 
 @jit
@@ -1360,6 +1401,7 @@ def step_env(
     new_obs, new_env_state, reward, new_done, info = env.step(
         env_step_rng, env_state, action, env_params
     )
+    # todo: seems to be off by one? The reward at this transition is the reward for the next transition?
     transition = Transition(
         last_hs=last_hs,
         obs=last_obs,  # doesn't store the next observation, interesting.
@@ -1468,11 +1510,20 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
     effective_num_envs = config["NUM_ENVS"] * jax.device_count()
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config["NUM_STEPS"]
-    # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
+    save_dir = Path(config["SAVE_PATH"])
+
+    if save_dir.exists():
+        # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
+        name = save_dir.name
+        id = save_dir.name
+    else:
+        name = f"{dist_env.job_id}_{dist_env.global_rank}"
+        id = f"{dist_env.job_id}_{dist_env.global_rank}"
+
     _run = wandb.init(
         entity=_config["ENTITY"],
         project=_config["PROJECT"],
-        # dir=save_dir,
+        dir=save_dir,
         resume="allow",
         tags=[
             alg_name.upper(),
@@ -1480,8 +1531,8 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
             f"jax_{jax.__version__}",
         ],
         # config.get("NAME", f"{config['ALG_NAME']}_{config['ENV_NAME']}"),
-        name=f"{dist_env.job_id}_{dist_env.global_rank}",
-        id=f"{dist_env.job_id}_{dist_env.global_rank}",
+        name=name,
+        id=id,
         group=str(dist_env.job_id),
         mode=_config["WANDB_MODE"],
         config=dict(

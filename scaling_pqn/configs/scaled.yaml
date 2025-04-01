@@ -4,11 +4,11 @@ defaults:
 NUM_ENVS: 3072
 NUM_STEPS: 128
 NUM_MINIBATCHES: 12
-lr_scaler:
-  _target_: scaling_pqn.lr_scaling.linear
-  _partial_: True
-  base_lr: $LR
-  num_envs: $NUM_ENVS
+# lr_scaler:
+#   _target_: scaling_pqn.lr_scaling.linear
+#   _partial_: True
+#   base_lr: $LR
+#   num_envs: $NUM_ENVS
 
 # Here we run the job in multiple chunks of 3 hours using job arrays.
 SAVE_PATH: logs/${oc.env:SLURM_ARRAY_JOB_ID,${oc.env:SLURM_JOB_ID}}

@@ -8,7 +8,7 @@ HYP_TUNE: False
 # wandb params
 WANDB_MODE: "offline" # set to online to activate wandb
 ENTITY: ""
-PROJECT: ""
+PROJECT: "scaling_pqn"
 WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
 
 # where to save the params (if None, will not save)
@@ -32,7 +32,7 @@ EPS_START: 1.
 EPS_FINISH: 0.005
 EPS_DECAY: 0.1 # ratio of total updates
 NUM_MINIBATCHES: 4 # minibatches per epoch
-NUM_EPOCHS: 4 # minibatches per epoch
+NUM_EPOCHS: 4 # updates per epoch
 NORM_INPUT: True
 NORM_TYPE: "batch_norm" # layer_norm or batch_norm
 HIDDEN_SIZE: 512
