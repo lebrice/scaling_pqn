@@ -646,8 +646,8 @@ def train(
         network=network,
         env_params=env_params,
         eps_scheduler=eps_scheduler,
-        num_steps_per_env=config["NUM_STEPS"],
-        num_envs=config["NUM_ENVS"],
+        num_steps_per_env=num_steps_per_env,
+        num_envs=num_envs,
         num_minibatches=config["NUM_MINIBATCHES"],
         gamma=config["GAMMA"],
         lambda_=config["LAMBDA"],
@@ -675,8 +675,9 @@ def train(
 
     # TODO: resuming doesn't actually currently work!
     runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
-    runner_state = _resume_if_checkpoint_exists(checkpoint_dir, checkpoint_manager, runner_state)
-    config: Config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
+    runner_state, config = _resume_if_checkpoint_exists(
+        checkpoint_dir, checkpoint_manager, runner_state, config
+    )
 
     # Handy shortcut to create create async logging/tensorboard writer.
     # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
@@ -775,19 +776,27 @@ def _resume_if_checkpoint_exists(
     checkpoint_dir: Path,
     checkpoint_manager: ocp.CheckpointManager,
     initial_runner_state: RunnerState,
-) -> RunnerState:
+    config: Config,
+) -> tuple[RunnerState, Config]:
     if not checkpoint_dir.exists() or checkpoint_manager.latest_step() is None:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         checkpoint_manager.save(0, args=ocp.args.StandardSave(initial_runner_state))  # type: ignore
-        return initial_runner_state
+        (checkpoint_dir / "config.yaml").write_text(yaml.dump(config))
+        return initial_runner_state, config
 
     _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
     runner_state = checkpoint_manager.restore(
         checkpoint_manager.latest_step(),
         # args=ocp.args.StandardRestore(_shapes_dtypes),  # type: ignore
     )
-    assert isinstance(runner_state, RunnerState)
-    return runner_state
+    config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
+    assert isinstance(runner_state, dict)
+    runner_state = RunnerState(
+        train_state=runner_state["train_state"],
+        rng=runner_state["rng"],
+        expl_state=runner_state["rng"],
+    )
+    return runner_state, config
 
 
 def metrics_str(metrics: dict[str, jax.Array]):
@@ -1459,10 +1468,12 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
     effective_num_envs = config["NUM_ENVS"] * jax.device_count()
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config["NUM_STEPS"]
-
+    # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
     _run = wandb.init(
         entity=_config["ENTITY"],
         project=_config["PROJECT"],
+        # dir=save_dir,
+        resume="allow",
         tags=[
             alg_name.upper(),
             env_name.upper(),
