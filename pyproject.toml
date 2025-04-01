@@ -23,7 +23,6 @@ dependencies = [
     "wandb>=0.19.7",
     "xtils>=0.1.0",
     "jax[cuda12]>=0.5.2",
-    "tensorboard>=2.19.0",
     "distrax>=0.1.5",
     "tensorflow>=2.19.0",
     "clu>=0.0.12",

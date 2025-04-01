@@ -4,11 +4,11 @@
         "source.fixAll.ruff": "explicit"
     },
     "search.exclude": {
-        "**/node_modules": true,
-        "**/bower_components": true,
         "**/*.code-search": true,
-        "wandb": true,
-        "logs": true
+        "**/bower_components": true,
+        "**/node_modules": true,
+        "**/logs/**": true,
+        "**/wandb/**": true
     },
     "files.exclude": {
         "**/.git": true,

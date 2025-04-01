@@ -10,7 +10,6 @@ JAX_TRACEBACK_FILTERING=off srun --pty --nodes=1 --ntasks-per-node=1 --gpus-per-
 from __future__ import annotations
 
 import ast
-import copy
 import dataclasses
 import functools
 import logging
@@ -50,7 +49,6 @@ import jax.numpy as jnp
 import numpy as np
 import omegaconf
 import optax
-import orbax.checkpoint as obc  # noqa
 import orbax.checkpoint as ocp
 import rich.logging
 import rich.syntax
@@ -61,10 +59,11 @@ from craftax.craftax_env import make_craftax_env_from_name
 from flax.core.frozen_dict import FrozenDict
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
+from hydra.conf import HydraConf
+from hydra.core.hydra_config import HydraConfig
 from jax._src.distributed import initialize as jax_distributed_initialize
 from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, PartitionSpec
-from jax_tqdm import scan_tqdm
 from omegaconf import OmegaConf
 from rich import print
 from safetensors.flax import load_file, save_file
@@ -270,12 +269,9 @@ def main(dict_config: omegaconf.DictConfig):
         print("Config:")
         rich.print(rich.syntax.Syntax(yaml.dump(dict(_config)), lexer="yaml"))
 
-    alg_name = config.get("ALG_NAME", "pqn_rnn")
-    env_name = config["ENV_NAME"]
-
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
-    wandb_init(dist_env, config)
+    wandb_init(dist_env, config, hydra_config=HydraConfig.get())
 
     rng = jax.random.key(config["SEED"])
 
@@ -332,46 +328,7 @@ def main(dict_config: omegaconf.DictConfig):
     # mean_metrics = jax.lax.pmean(outs["metrics"], ("x", "y"))
     # print(jax.tree.map(jnp.shape, mean_metrics))
 
-    if (save_path := config.get("SAVE_PATH")) is not None:
-        model_state = outs["runner_state"][0]
-        save_dir = os.path.join(save_path, env_name)
-        os.makedirs(save_dir, exist_ok=True)
-        OmegaConf.save(
-            config,
-            os.path.join(save_dir, f"{alg_name}_{env_name}_seed{config['SEED']}_config.yaml"),
-        )
-
-        for i, rng in enumerate([rng]):
-            params = jax.tree.map(lambda x: x[i], model_state.params)
-            save_path = os.path.join(
-                save_dir,
-                f"{alg_name}_{env_name}_seed{config['SEED']}_vmap{i}.safetensors",
-            )
-            save_params(params, save_path)
-
     jax.distributed.shutdown()
-
-
-def scan_with_progress[
-    Carry,
-    In: int | jax.Array | tuple[int | jax.Array, ...],
-    Out,
-](
-    fn: Callable[[Carry, In], tuple[Carry, Out]],
-    init: Carry,
-    xs: In,
-    length: int,
-    desc: str | None = None,
-    **kwargs,
-) -> tuple[Carry, Out]:
-    if desc:
-        kwargs["desc"] = desc
-    return jax.lax.scan(
-        scan_tqdm(length, **kwargs)(fn),
-        init=init,
-        xs=xs,
-        length=length,
-    )
 
 
 def get_distributed_testing_fn(
@@ -529,7 +486,9 @@ def get_distributed_train_epoch_fn(
     return distributed_train_epoch
 
 
-# @jit  # called once per node?
+# todo: doubt that this `train` function could be jitted, and even so,
+# not sure if there's really a benefit in doing so.
+# @jit
 def train(
     rng: chex.PRNGKey,  # global base rng (same on all nodes and tasks).
     config: Static[Config],
@@ -605,7 +564,6 @@ def train(
     # TRAINING LOOP
     # todo: potentially resume this by loading this initial state from a file.
 
-    current_epoch = 0
     network_init_rng = rng
     train_state = create_agent(
         network_init_rng,
@@ -672,32 +630,32 @@ def train(
             )
         ocp.test_utils.erase_and_create_empty(default_checkpoint_dir)
         checkpoint_dir = default_checkpoint_dir
-
     checkpoint_dir = checkpoint_dir.resolve()
-    options = ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=100)
-    checkpoint_manager = ocp.CheckpointManager(checkpoint_dir, options=options)
 
-    # TODO: resuming doesn't actually currently work!
+    checkpoint_manager = ocp.CheckpointManager(
+        checkpoint_dir,
+        options=ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=100),
+    )
+
     runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
     runner_state, config = _resume_if_checkpoint_exists(
         checkpoint_dir, checkpoint_manager, runner_state, config
     )
 
-    # Handy shortcut to create create async logging/tensorboard writer.
-    # BUG: `clu` has a hidden tensorflow dependency?! WHY?!
-    # metric_writer = clu.metric_writers.create_default_writer(checkpoint_dir)
-
+    # todo: These are a bit annoying to setup and use and don't seem to provide much value atm.
     hooks = [
         # Outputs progress via metric writer (in this case logs & TensorBoard).
         # periodic_actions.ReportProgress(
         #     num_train_steps=total_timesteps, every_secs=60, writer=metric_writer
         # ),
         # periodic_actions.ProfileAllHosts(logdir=str(checkpoint_dir)),
-        # periodic_actions.
     ]
+    current_epoch = runner_state.train_state.timesteps // env_steps_per_loop_iteration
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
     pbar = tqdm.tqdm(
         range(current_epoch, num_epochs),
+        initial=current_epoch,
+        total=num_epochs,
         desc="Training",
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
         unit_scale=env_steps_per_loop_iteration,
@@ -706,13 +664,18 @@ def train(
 
     train_metrics = {}
     for epoch in pbar:
+        start_time = time.time()
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
             (train_state, exploration_state, rngs),
             jnp.asarray(epoch),
         )
-
+        train_metrics = jax.block_until_ready(train_metrics)
+        end_time = time.time()
+        env_steps_per_second = env_steps_per_loop_iteration / (end_time - start_time)
         # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
         wandb.log(train_metrics, step=train_state.timesteps)
+        wandb.log({"env_steps_per_second": env_steps_per_second}, step=train_state.timesteps)
+
         pbar.set_postfix(metrics_str(train_metrics))
 
         for hook in hooks:
@@ -746,8 +709,8 @@ def train(
     #     unit_scale=env_steps_per_loop_iteration,
     #     unit="Environment steps",
     # )
+    checkpoint_manager.close()
 
-    checkpoint_manager.wait_until_finished()
     # todo: should have a `test_rng` that is clearly separated from `rng`.
     test_rng = rng
     actor_keys = jax.random.split(test_rng, jax.device_count())
@@ -789,9 +752,11 @@ def _resume_if_checkpoint_exists(
         (checkpoint_dir / "config.yaml").write_text(yaml.dump(config))
         return initial_runner_state, config
 
-    _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
+    latest_step = checkpoint_manager.latest_step()
+    logger.info(f"Resuming from checkpoint at step {latest_step} from {checkpoint_dir}")
+    # _shapes_dtypes = jax.tree.map(ocp.utils.to_shape_dtype_struct, initial_runner_state)
     runner_state = checkpoint_manager.restore(
-        checkpoint_manager.latest_step(),
+        latest_step,
         # args=ocp.args.StandardRestore(_shapes_dtypes),  # type: ignore
     )
     config = yaml.safe_load((checkpoint_dir / "config.yaml").read_text())
@@ -799,9 +764,11 @@ def _resume_if_checkpoint_exists(
 
     assert isinstance(runner_state, dict)
     runner_state = RunnerState(
-        train_state=runner_state["train_state"],
+        train_state=dataclasses.replace(
+            initial_runner_state.train_state, **runner_state["train_state"]
+        ),
         rng=runner_state["rng"],
-        expl_state=runner_state["rng"],
+        expl_state=ExplorationState(**runner_state["expl_state"]),
     )
     return runner_state, config
 
@@ -810,7 +777,12 @@ def metrics_str(metrics: dict[str, jax.Array]):
     filtered = {
         k: v.item() for k, v in metrics.items() if not k.startswith("Achievements") or v != 0
     }
-    return {k: v for k, v in sorted(filtered.items(), key=lambda item: item[0].count("return"))}
+    return {
+        k: v
+        for k, v in sorted(
+            filtered.items(), key=lambda item: item[0].count("return"), reverse=True
+        )
+    }
 
 
 class Metrics(TypedDict):
@@ -1503,13 +1475,13 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
-def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
-    _config: Config = copy.deepcopy(config)
-    alg_name = config.get("ALG_NAME", "pqn_rnn")
-    env_name = config["ENV_NAME"]
+def wandb_init(dist_env: SlurmDistributedEnv, config: Config, hydra_config: HydraConf):
     effective_num_envs = config["NUM_ENVS"] * jax.device_count()
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config["NUM_STEPS"]
+
+    print(f"Effective number of environments: {effective_num_envs}")
+    print(f"Environment steps per 'epoch': {effective_batch_size}")
     save_dir = Path(config["SAVE_PATH"])
 
     if save_dir.exists():
@@ -1518,25 +1490,30 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config):
         id = save_dir.name
     else:
         name = f"{dist_env.job_id}_{dist_env.global_rank}"
+        if hydra_config.job.config_name:
+            name = f"{hydra_config.job.config_name}_{name}"
         id = f"{dist_env.job_id}_{dist_env.global_rank}"
+    tags = [
+        config["ENV_NAME"].upper(),
+        f"jax_{jax.__version__}",
+    ]
+    if hydra_config.job.config_name:
+        tags.append(hydra_config.job.config_name)
 
-    _run = wandb.init(
-        entity=_config["ENTITY"],
-        project=_config["PROJECT"],
-        dir=save_dir,
+    return wandb.init(
+        entity=config["ENTITY"],
+        project=config["PROJECT"],
+        # dir=save_dir,  # todo: not sure this is actually good to use.
+        mode=config.get("WANDB_MODE", "online" if "http_proxy" in os.environ else "offline"),
         resume="allow",
-        tags=[
-            alg_name.upper(),
-            env_name.upper(),
-            f"jax_{jax.__version__}",
-        ],
-        # config.get("NAME", f"{config['ALG_NAME']}_{config['ENV_NAME']}"),
+        tags=tags,
         name=name,
         id=id,
         group=str(dist_env.job_id),
-        mode=_config["WANDB_MODE"],
+        # mode=config["WANDB_MODE"],
+        # todo: use a flattened config with '.' as separator.
         config=dict(
-            **{k: v for k, v in _config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
+            **{k: v for k, v in config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
             dist_env=dataclasses.asdict(dist_env),
             effective_num_envs=effective_num_envs,
             effective_batch_size=effective_batch_size,
