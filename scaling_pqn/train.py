@@ -664,19 +664,25 @@ def train(
 
     train_metrics = {}
     for epoch in pbar:
-        start_time = time.time()
+        # start_time = time.time()
+        start_time = jax.pure_callback(time.time, result_shape_dtypes=(), vmap_method="sequential")
         (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
             (train_state, exploration_state, rngs),
             jnp.asarray(epoch),
         )
         train_metrics = jax.block_until_ready(train_metrics)
-        end_time = time.time()
+        end_time = jax.pure_callback(time.time, result_shape_dtypes=(), vmap_method="sequential")
         env_steps_per_second = env_steps_per_loop_iteration / (end_time - start_time)
         # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
-        wandb.log(train_metrics, step=train_state.timesteps)
-        wandb.log({"env_steps_per_second": env_steps_per_second}, step=train_state.timesteps)
-
-        pbar.set_postfix(metrics_str(train_metrics))
+        jax.experimental.io_callback(wandb.log, train_metrics, step=train_state.timesteps)
+        jax.experimental.io_callback(
+            wandb.log,
+            {"env_steps_per_second": env_steps_per_second},
+            step=train_state.timesteps,
+            # todo: use the sharding argument to only run this callback on the first task somehow?
+            # sharding=...,
+        )
+        jax.experimental.io_callback(pbar.set_postfix, metrics_str(train_metrics))
 
         for hook in hooks:
             hook(epoch)
@@ -703,11 +709,13 @@ def train(
     #     init=(train_state, exploration_state, rngs),
     #     xs=jnp.arange(current_epoch, num_epochs),
     #     length=num_epochs - current_epoch,
-    #     desc="Training...",
-    #     # desc="Training",
+    #     # progress bar args:
+    #     initial=current_epoch,
+    #     total=num_epochs,
     #     disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
     #     unit_scale=env_steps_per_loop_iteration,
     #     unit="Environment steps",
+    #     desc="Training...",
     # )
     checkpoint_manager.close()
 
