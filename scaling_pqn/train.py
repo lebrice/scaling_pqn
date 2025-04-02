@@ -5,6 +5,14 @@ This script uses BatchRenorm for more effective batch normalization in long trai
 JAX_TRACEBACK_FILTERING=off srun --pty --nodes=1 --ntasks-per-node=1 --gpus-per-task=4 --cpus-per-task=48 --mem=0 --partition=gpubase_bynode_b3 \
     uv run python train.py
 ```
+
+TODOS:
+- read "Meta-learning optimizers for communication-efficient learning."
+- Remove shard_map or use it to shard the seeds instead of the batch dimension.
+- Add a script that uses Orion + jax.vmap to super-efficiently tune the hparams.
+- Figure out a good metric that is correlated with the optimization working well (baseline).
+    - Something to do with the gradient magniture or variance?
+    - Something about the data-per-update ratio? (also checkout the paper about scaling the LR in RL)
 """
 
 from __future__ import annotations
@@ -661,7 +669,6 @@ def train(
         unit_scale=env_steps_per_loop_iteration,
         unit="Environment steps",
     )
-    # todo: read "Meta-learning optimizers for communication-efficient learning."
     train_metrics = {}
     for epoch in pbar:
         # start_time = time.time()
