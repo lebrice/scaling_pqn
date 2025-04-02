@@ -661,7 +661,7 @@ def train(
         unit_scale=env_steps_per_loop_iteration,
         unit="Environment steps",
     )
-
+    # todo: read "Meta-learning optimizers for communication-efficient learning."
     train_metrics = {}
     for epoch in pbar:
         # start_time = time.time()
