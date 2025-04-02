@@ -1,19 +1,15 @@
+"""Seems to be taken from https://github.com/MichaelTMatthews/Craftax_Baselines/blob/main/ppo_rnn.py#L40"""
 
-# Seems to be taken from https://github.com/MichaelTMatthews/Craftax_Baselines/blob/main/ppo_rnn.py#L40
-
-
-import numpy as np
+from collections.abc import Sequence
 from functools import partial
-from scaling_pqn.networks.layers import BatchRenorm
-
+from typing import Literal
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import numpy as np
 
-
-from collections.abc import Sequence
-from typing import Literal
+from scaling_pqn.networks.layers import BatchRenorm
 
 
 class ScannedRNN(nn.Module):

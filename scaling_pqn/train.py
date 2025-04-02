@@ -68,7 +68,7 @@ from omegaconf import OmegaConf
 from rich import print
 from safetensors.flax import load_file, save_file
 from typing_extensions import NotRequired
-from xtils.jitpp import Static, jit
+from xtils.jitpp import Donate, Static, jit
 
 import wandb
 from scaling_pqn.craftax_wrappers import (
@@ -217,7 +217,7 @@ class Config(TypedDict):
     NUM_LAYERS: NotRequired[int]
     ENTITY: str
     PROJECT: str
-    WANDB_MODE: Literal["disabled", "online", "offline"]
+    WANDB_MODE: NotRequired[Literal["disabled", "online", "offline"]]
     ALG_NAME: str
     SAVE_PATH: str
     WANDB_LOG_ALL_SEEDS: NotRequired[bool]
@@ -1017,7 +1017,7 @@ def _greedy_env_step(
 
 @jit
 def train_epoch(
-    carry: tuple[CustomTrainState, ExplorationState],
+    carry: Donate[tuple[CustomTrainState, ExplorationState]],
     epoch: jax.Array,
     *,
     env_base_rng: chex.PRNGKey,
@@ -1090,7 +1090,7 @@ def train_epoch(
 
 @jit
 def _learn_epoch(
-    train_state: CustomTrainState,
+    train_state: Donate[CustomTrainState],
     epoch: jax.Array,
     *,
     transitions: Transition,
@@ -1139,7 +1139,7 @@ def _learn_epoch(
 
 @jit
 def update_network(
-    train_state: CustomTrainState,
+    train_state: Donate[CustomTrainState],
     minibatch: Transition,
     *,
     network: Static[RNNQNetwork],
@@ -1499,6 +1499,12 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config, hydra_config: Hydr
     ]
     if hydra_config.job.config_name:
         tags.append(hydra_config.job.config_name)
+    # jax.experimental.io_callback(wandb.log, )
+    # todo: return a list of wandb.Run objects? is that possible?
+    # wandb_runs = []
+    # for seed in range(config["NUM_SEEDS"]):
+    #     wandb_runs.append(wandb.init(...))
+    # return wandb_runs
 
     return wandb.init(
         entity=config["ENTITY"],

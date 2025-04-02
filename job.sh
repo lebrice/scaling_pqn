@@ -14,7 +14,7 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 # Note: could potentially affect jax.distributed.initialize (according
 #to the warning that appears when it is used).
-# module load httpproxy/1.0
+module load httpproxy/1.0
 
 # todo: prevent changes in $HOME from messing up pending jobs.
 # git clone ~/repos/scaling_pqn /tmp/scaling_pqn
