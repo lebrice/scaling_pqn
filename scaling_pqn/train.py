@@ -22,7 +22,6 @@ import dataclasses
 import functools
 import logging
 import os
-import sys
 import time
 import typing
 import warnings
@@ -61,7 +60,6 @@ import orbax.checkpoint as ocp
 import rich.logging
 import rich.syntax
 import rich.text
-import tqdm
 import yaml
 from craftax.craftax_env import make_craftax_env_from_name
 from flax.core.frozen_dict import FrozenDict
@@ -249,7 +247,7 @@ def main(dict_config: omegaconf.DictConfig):
     _config = FrozenDict(_config_dict)
     config: Config = typing.cast(Config, _config)
 
-    save_path = Path(config["SAVE_PATH"])
+    # save_path = Path(config["SAVE_PATH"])
     dist_env = SlurmDistributedEnv()
     setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 1))
     task_gpus = list(range(dist_env.gpus_per_task))
@@ -279,10 +277,9 @@ def main(dict_config: omegaconf.DictConfig):
 
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
-    wandb_init(dist_env, config, hydra_config=HydraConfig.get())
-
     rng = jax.random.key(config["SEED"])
 
+    wandb_init(dist_env, config, hydra_config=HydraConfig.get())
     # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
 
@@ -303,17 +300,25 @@ def main(dict_config: omegaconf.DictConfig):
     # this across devices.
     # num_seeds = config["NUM_SEEDS"]
     # rngs = jax.random.split(rng, num_seeds)
-    # train_fn = jax.jit(jax.vmap(train_fn, axis_name="seeds")).lower(rngs).compile()
+    train_fn = functools.partial(
+        train,
+        config=FrozenDict(config),  # type: ignore
+        base_env=base_env,
+        env_params=env_params,
+    )
+    if config["NUM_SEEDS"] > 1:
+        rngs = jax.random.split(rng, config["NUM_SEEDS"])
+        train_fn = jax.vmap(train_fn, axis_name="seeds")
+    else:
+        rngs = rng
+
+    logger.info("starting to JIT the train_fn.")
+    t0 = time.time()
+    train_fn = jax.jit(train_fn).lower(rngs).compile()
+    logger.info(f"Took {time.time() - t0} to JIT the train_fn.")
 
     _start = time.time()
-    outs: Results = jax.block_until_ready(
-        train(
-            rng,
-            config=FrozenDict(config),  # type: ignore
-            base_env=base_env,
-            env_params=env_params,
-        )
-    )
+    outs: Results = jax.block_until_ready(train_fn(rngs))
     time_taken = time.time() - _start
     logger.info(f"Took {time_taken} seconds to complete.")
     n_steps_done = outs["runner_state"].train_state.timesteps
@@ -357,9 +362,9 @@ def get_distributed_testing_fn(
         jax.experimental.shard_map.shard_map,
         mesh=mesh,
         in_specs=(
-            replicated,  # Replicate these on each
-            replicated,  # Replicate these on each
-            per_device,
+            replicated,  # Replicate these on each  # type: ignore
+            replicated,  # Replicate these on each  # type: ignore
+            per_device,  # type: ignore
         ),
         out_specs=PartitionSpec(),
         check_rep=False,  # get weird error with scan input / output sharding being different?
@@ -409,25 +414,25 @@ def get_distributed_train_epoch_fn(
         shard_map,
         mesh=mesh,
         in_specs=(
-            (
-                replicated,  # train_state: CustomTrainState
-                per_device,  # expl_state: _ExplorationState
-                per_device,  # rng: chex.PRNGKey
+            RunnerState(
+                replicated,  # train_state: CustomTrainState  # type: ignore
+                per_device,  # expl_state: _ExplorationState  # type: ignore
+                per_device,  # rng: chex.PRNGKey  # type: ignore
             ),
             replicated,  # update
         ),
         out_specs=(
-            (
-                replicated,  # train_state: CustomTrainState
-                per_device,  # expl_state: _ExplorationState
-                per_device,  # rng: chex.PRNGKey
+            RunnerState(
+                replicated,  # train_state: CustomTrainState  # type: ignore
+                per_device,  # expl_state: _ExplorationState  # type: ignore
+                per_device,  # rng: chex.PRNGKey  # type: ignore
             ),
             replicated,  # metrics
         ),
         check_rep=False,  # get weird error with scan input / output sharding being different?
     )
     def distributed_train_epoch(
-        carry: tuple[CustomTrainState, ExplorationState, chex.PRNGKey],
+        carry: RunnerState,
         epoch: jax.Array,
     ):
         train_state, exploration_state, rng = carry
@@ -471,7 +476,7 @@ def get_distributed_train_epoch_fn(
         # jax.debug.print("rng: {} Loss {}", rng, loss)
         # Some metrics shouldn't be averaged! They should be summed.
         # for example `returned_episode`w
-        # todo: Check if the achivements should be averaged.
+        # todo: Check if the achievements should be averaged.
         summed_metrics = jax.lax.psum(
             {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
             axis_name="batch",
@@ -489,9 +494,13 @@ def get_distributed_train_epoch_fn(
         )
 
         rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
-        return (new_train_state, exploration_state, rng), metrics
+        return RunnerState(new_train_state, exploration_state, rng), metrics
 
     return distributed_train_epoch
+
+
+def log_wandb(step: jax.Array, *stuff):
+    jax.experimental.io_callback(wandb.log, (), *stuff, step=step)
 
 
 # todo: doubt that this `train` function could be jitted, and even so,
@@ -630,7 +639,7 @@ def train(
     rngs = jax.random.split(rng, jax.device_count())
 
     if checkpoint_dir is None:
-        default_checkpoint_dir = Path("logs/default").resolve()
+        default_checkpoint_dir = Path(os.environ["SCRATCH"]) / "logs/default"
         print(f"Using a default checkpoint dir of {default_checkpoint_dir}")
         if default_checkpoint_dir.exists():
             warnings.warn(
@@ -640,91 +649,141 @@ def train(
         checkpoint_dir = default_checkpoint_dir
     checkpoint_dir = checkpoint_dir.resolve()
 
-    checkpoint_manager = ocp.CheckpointManager(
-        checkpoint_dir,
-        options=ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=100),
-    )
+    # checkpoint_manager = ocp.CheckpointManager(
+    #     checkpoint_dir,
+    #     options=ocp.CheckpointManagerOptions(max_to_keep=3, save_interval_steps=100),
+    # )
 
     runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
-    runner_state, config = _resume_if_checkpoint_exists(
-        checkpoint_dir, checkpoint_manager, runner_state, config
-    )
+    # todo: make this vmap-able as a callback somehow.
+    # runner_state, config = _resume_if_checkpoint_exists(
+    #     checkpoint_dir, checkpoint_manager, runner_state, config
+    # )
+    # current_epoch = runner_state.train_state.timesteps // env_steps_per_loop_iteration
 
-    # todo: These are a bit annoying to setup and use and don't seem to provide much value atm.
-    hooks = [
-        # Outputs progress via metric writer (in this case logs & TensorBoard).
-        # periodic_actions.ReportProgress(
-        #     num_train_steps=total_timesteps, every_secs=60, writer=metric_writer
-        # ),
-        # periodic_actions.ProfileAllHosts(logdir=str(checkpoint_dir)),
-    ]
-    current_epoch = runner_state.train_state.timesteps // env_steps_per_loop_iteration
+    current_epoch = 0
     print(f"Current epoch: {current_epoch} out of {num_epochs} total epochs")
-    pbar = tqdm.tqdm(
-        range(current_epoch, num_epochs),
-        initial=current_epoch,
-        total=num_epochs,
-        desc="Training",
-        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-        unit_scale=env_steps_per_loop_iteration,
-        unit="Environment steps",
-    )
-    train_metrics = {}
-    for epoch in pbar:
-        # start_time = time.time()
-        start_time = jax.pure_callback(time.time, result_shape_dtypes=(), vmap_method="sequential")
-        (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
-            (train_state, exploration_state, rngs),
+
+    def iteration(
+        runner_state: RunnerState, epoch: jax.Array
+    ) -> tuple[RunnerState, dict[str, jax.Array]]:
+        # (train_state, exploration_state, rngs)
+
+        start_time = jax.pure_callback(
+            time.time,
+            result_shape_dtypes=jax.ShapeDtypeStruct((), jnp.float32),
+            vmap_method="sequential",
+        )
+
+        runner_state, train_metrics = distributed_train_epoch(
+            runner_state,
             jnp.asarray(epoch),
         )
-        train_metrics = jax.block_until_ready(train_metrics)
-        end_time = jax.pure_callback(time.time, result_shape_dtypes=(), vmap_method="sequential")
+        runner_state = jax.block_until_ready(runner_state)
+        end_time = jax.pure_callback(
+            time.time,
+            result_shape_dtypes=jax.ShapeDtypeStruct((), jnp.float32),
+            vmap_method="sequential",
+        )
+        jax.experimental.io_callback(
+            lambda *things: logger.info("Time taken for iteration {}: {}", *things),
+            (),
+            epoch,
+            end_time - start_time,
+        )
         env_steps_per_second = env_steps_per_loop_iteration / (end_time - start_time)
         # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
-        jax.experimental.io_callback(wandb.log, train_metrics, step=train_state.timesteps)
+        jax.experimental.io_callback(
+            wandb.log, (), train_metrics, step=runner_state.train_state.timesteps
+        )
         jax.experimental.io_callback(
             wandb.log,
+            (),
             {"env_steps_per_second": env_steps_per_second},
-            step=train_state.timesteps,
+            step=runner_state.train_state.timesteps,
             # todo: use the sharding argument to only run this callback on the first task somehow?
             # sharding=...,
         )
-        jax.experimental.io_callback(pbar.set_postfix, metrics_str(train_metrics))
+        # checkpoint_manager.save(
+        #     epoch,
+        #     args=ocp.args.StandardSave(
+        #         RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
+        #     ),
+        #     metrics=train_metrics,
+        # )
+        return runner_state, train_metrics
 
-        for hook in hooks:
-            hook(epoch)
-
-        checkpoint_manager.save(
-            epoch,
-            args=ocp.args.StandardSave(
-                RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
-            ),
-            metrics=train_metrics,
-        )
-
-    checkpoint_manager.save(
-        num_epochs,
-        args=ocp.args.StandardSave(
-            RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
-        ),
-        metrics=train_metrics,
-        force=True,
-    )
-
-    # (train_state, exploration_state, rngs), metrics = scan_with_progress(
-    #     distributed_train_epoch,
-    #     init=(train_state, exploration_state, rngs),
-    #     xs=jnp.arange(current_epoch, num_epochs),
-    #     length=num_epochs - current_epoch,
-    #     # progress bar args:
+    # pbar = tqdm.tqdm(
+    #     range(current_epoch, num_epochs),
     #     initial=current_epoch,
     #     total=num_epochs,
+    #     desc="Training",
     #     disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
     #     unit_scale=env_steps_per_loop_iteration,
     #     unit="Environment steps",
-    #     desc="Training...",
     # )
-    checkpoint_manager.close()
+    # train_metrics = {}
+    # todo: These are a bit annoying to setup and use and don't seem to provide much value atm.
+    # hooks = [
+    #     # Outputs progress via metric writer (in this case logs & TensorBoard).
+    #     clu.periodic_actions.ReportProgress(
+    #         num_train_steps=total_timesteps, every_secs=60, writer=metric_writer
+    #     ),
+    #     clu.periodic_actions.ProfileAllHosts(logdir=str(checkpoint_dir)),
+    # ]
+    # for epoch in pbar:
+    #     # start_time = time.time()
+    #     start_time = jax.pure_callback(time.time, result_shape_dtypes=(), vmap_method="sequential")
+    #     (train_state, exploration_state, rngs), train_metrics = distributed_train_epoch(
+    #         (train_state, exploration_state, rngs),
+    #         jnp.asarray(epoch),
+    #     )
+    #     train_metrics = jax.block_until_ready(train_metrics)
+    #     end_time = jax.pure_callback(time.time, result_shape_dtypes=(), vmap_method="sequential")
+    #     env_steps_per_second = env_steps_per_loop_iteration / (end_time - start_time)
+    #     # metric_writer.write_scalars(step=train_state.timesteps, scalars=train_metrics)
+    #     jax.experimental.io_callback(wandb.log, train_metrics, step=train_state.timesteps)
+    #     jax.experimental.io_callback(
+    #         wandb.log,
+    #         {"env_steps_per_second": env_steps_per_second},
+    #         step=train_state.timesteps,
+    #         # todo: use the sharding argument to only run this callback on the first task somehow?
+    #         # sharding=...,
+    #     )
+    #     jax.experimental.io_callback(pbar.set_postfix, metrics_str(train_metrics))
+
+    #     for hook in hooks:
+    #         hook(epoch)
+
+    #     checkpoint_manager.save(
+    #         epoch,
+    #         args=ocp.args.StandardSave(
+    #             RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)  # type: ignore
+    #         ),
+    #         metrics=train_metrics,
+    #     )
+
+    runner_state, train_metrics = jax.lax.scan(
+        iteration,
+        init=runner_state,
+        xs=jnp.arange(current_epoch, num_epochs),
+        length=num_epochs - current_epoch,
+        # progress bar args:
+        # initial=current_epoch,
+        # total=num_epochs,
+        # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        # unit_scale=env_steps_per_loop_iteration,
+        # unit="Environment steps",
+        # desc="Training...",
+    )
+    # todo: make this into a vmappable callback.
+    # checkpoint_manager.save(
+    #     num_epochs,
+    #     args=ocp.args.StandardSave(runner_state),  # type: ignore
+    #     metrics=train_metrics,
+    #     force=True,
+    # )
+    # checkpoint_manager.close()
 
     # todo: should have a `test_rng` that is clearly separated from `rng`.
     test_rng = rng
@@ -732,10 +791,14 @@ def train(
     env_key = test_rng
     test_metrics = distributed_test_fn(train_state, env_key, actor_keys)
     logger.info(f"Test Metrics: {test_metrics}")
-    wandb.log({f"test/{k}": v for k, v in test_metrics.items()}, step=train_state.timesteps)
-
+    jax.experimental.io_callback(
+        wandb.log,
+        (),
+        {f"test/{k}": v for k, v in test_metrics.items()},
+        step=train_state.timesteps,
+    )
     return Results(
-        runner_state=RunnerState(train_state, exploration_state, rngs),
+        runner_state=runner_state,
         train_metrics=train_metrics,
         test_metrics=test_metrics,
     )
@@ -1476,14 +1539,14 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
         force=True,
     )
     if verbose == 0:
-        logger.setLevel(logging.ERROR)
-    elif verbose == 1:
+        # logger.setLevel(logging.ERROR)
         logger.setLevel(logging.WARNING)
-    elif verbose == 2:
+    elif verbose == 1:
         logger.setLevel(logging.INFO)
-    else:
-        assert verbose >= 3
+    elif verbose >= 2:
         logger.setLevel(logging.DEBUG)
+    # else:
+    #     assert verbose >= 3
 
     logging.getLogger("jax").setLevel(
         logging.DEBUG if verbose == 3 else logging.INFO if verbose == 2 else logging.WARNING

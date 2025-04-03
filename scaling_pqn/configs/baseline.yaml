@@ -9,17 +9,17 @@ HYP_TUNE: False
 # WANDB_MODE: "offline" # set to online to activate wandb
 ENTITY: ""
 PROJECT: "scaling_pqn"
-WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
+WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separately
 
 # where to save the params (if None, will not save)
 # SAVE_PATH: "./models"
-SAVE_PATH: logs/${oc.env:SLURM_JOB_ID}
+SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID}
 
 hydra:
   run:
     dir: ${SAVE_PATH}
   sweep:
-    dir: logs/${oc.env:SLURM_ARRAY_JOB_ID}
+    dir: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_ARRAY_JOB_ID}
     subdir: ${oc.env:SLURM_ARRAY_TASK_ID}
 
 ALG_NAME: "pqn_rnn"
