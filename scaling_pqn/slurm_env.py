@@ -37,22 +37,27 @@ class SlurmDistributedEnv:
     local_rank: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_LOCALID"]))
     num_tasks: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NTASKS"]))
     num_nodes: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_JOB_NUM_NODES"])
+        default_factory=lambda: int(os.environ.get("SLURM_JOB_NUM_NODES", 1))
     )
     ntasks_per_node: int = dataclasses.field(
         default_factory=lambda: int(
             os.environ.get(
                 "SLURM_NTASKS_PER_NODE",  # Only set if --ntasks-per-node is passed.
-                int(os.environ["SLURM_NTASKS"]) // int(os.environ["SLURM_JOB_NUM_NODES"]),
+                int(os.environ["SLURM_NTASKS"]) // int(os.environ.get("SLURM_JOB_NUM_NODES", 1)),
             )
         )
     )
     cpus_per_task: int = dataclasses.field(
-        default_factory=lambda: int(os.environ["SLURM_CPUS_PER_TASK"])
+        default_factory=lambda: int(
+            os.environ.get("SLURM_CPUS_PER_TASK", os.environ["SLURM_CPUS_ON_NODE"])
+        )
     )
     gpus_per_task: int = dataclasses.field(
-        default_factory=lambda: get_gpus_per_task(os.environ["SLURM_TRES_PER_TASK"])
-        or int(os.environ["SLURM_GPUS_ON_NODE"])
+        default_factory=lambda: (
+            get_gpus_per_task(os.environ["SLURM_TRES_PER_TASK"])
+            if "SLURM_TRES_PER_TASK" in os.environ
+            else int(os.environ["SLURM_GPUS_ON_NODE"])
+        )
     )
     node_index: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NODEID"]))
     node_list: tuple[str, ...] = dataclasses.field(
