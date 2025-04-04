@@ -38,9 +38,6 @@ from typing import (
 )
 
 import chex
-
-# import clu
-# import clu.metric_writers
 import einops
 import flax.core.frozen_dict
 import flax.jax_utils
@@ -60,6 +57,7 @@ import orbax.checkpoint as ocp
 import rich.logging
 import rich.syntax
 import rich.text
+import wandb
 import yaml
 from craftax.craftax_env import make_craftax_env_from_name
 from flax.core.frozen_dict import FrozenDict
@@ -76,7 +74,6 @@ from safetensors.flax import load_file, save_file
 from typing_extensions import NotRequired
 from xtils.jitpp import Donate, Static, jit
 
-import wandb
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
     LogWrapper,
@@ -248,9 +245,15 @@ def main(dict_config: omegaconf.DictConfig):
     config: Config = typing.cast(Config, _config)
 
     # save_path = Path(config["SAVE_PATH"])
-    dist_env = SlurmDistributedEnv()
-    setup_logging(dist_env.global_rank, dist_env.num_tasks, config.get("LOG_LEVEL", 1))
-    task_gpus = list(range(dist_env.gpus_per_task))
+    log_level = config.get("LOG_LEVEL", 1)
+    if SLURM_ENV:
+        setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
+        task_gpus = list(range(SLURM_ENV.gpus_per_task))
+        jax_distributed_initialize(local_device_ids=task_gpus)
+    else:
+        setup_logging(0, 1, log_level)
+        task_gpus = None
+
     # If we didn't use srun and used more than one task per node
     # (e.g. one task per GPU, we would use this):
     # task_gpus = list(
@@ -261,7 +264,7 @@ def main(dict_config: omegaconf.DictConfig):
     # )
     # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
     # doesn't quite work in Jax.
-    jax_distributed_initialize(local_device_ids=task_gpus)
+
     print("Starting.")
     # Note: the import needs to be done here, because it loads textures and such using jax.
     from craftax.craftax.envs.craftax_symbolic_env import (
@@ -269,9 +272,10 @@ def main(dict_config: omegaconf.DictConfig):
         CraftaxSymbolicEnvNoAutoReset,
     )
 
-    if dist_env.global_rank == 0:
-        print("Distributed env:")
-        rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(dist_env)), lexer="yaml"))
+    if jax.process_index() == 0:
+        if SLURM_ENV:
+            print("Distributed env:")
+            rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(SLURM_ENV)), lexer="yaml"))
         print("Config:")
         rich.print(rich.syntax.Syntax(yaml.dump(dict(_config)), lexer="yaml"))
 
@@ -279,7 +283,7 @@ def main(dict_config: omegaconf.DictConfig):
 
     rng = jax.random.key(config["SEED"])
 
-    wandb_init(dist_env, config, hydra_config=HydraConfig.get())
+    wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get())
     # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
 
@@ -1553,7 +1557,7 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
-def wandb_init(dist_env: SlurmDistributedEnv, config: Config, hydra_config: HydraConf):
+def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_config: HydraConf):
     effective_num_envs = config["NUM_ENVS"] * jax.device_count()
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config["NUM_STEPS"]
@@ -1566,11 +1570,15 @@ def wandb_init(dist_env: SlurmDistributedEnv, config: Config, hydra_config: Hydr
         # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
         name = save_dir.name
         id = save_dir.name
-    else:
+    elif dist_env:
         name = f"{dist_env.job_id}_{dist_env.global_rank}"
         if hydra_config.job.config_name:
             name = f"{hydra_config.job.config_name}_{name}"
         id = f"{dist_env.job_id}_{dist_env.global_rank}"
+    else:
+        name = hydra_config.job.override_dirname
+        id = None  # let wandb figure out the ID to use.
+
     tags = [
         config["ENV_NAME"].upper(),
         f"jax_{jax.__version__}",

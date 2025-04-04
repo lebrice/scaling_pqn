@@ -13,7 +13,7 @@ WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separately
 
 # where to save the params (if None, will not save)
 # SAVE_PATH: "./models"
-SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID}
+SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${hydra:job.override_dirname}}
 
 hydra:
   run:
