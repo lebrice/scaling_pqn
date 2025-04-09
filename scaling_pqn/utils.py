@@ -1,3 +1,4 @@
+import dataclasses
 import typing
 from collections.abc import Callable
 
@@ -7,7 +8,54 @@ import tqdm.auto
 import tqdm.notebook
 import tqdm.std
 from jax.debug import callback
-from xtils.jitpp import Static, jit
+from xtils.jitpp import Static, is_annotated_static, jit
+
+
+@typing.dataclass_transform(frozen_default=True, kw_only_default=True)
+def dataclass[T](dataclass_type: type[T]) -> type[T]:
+    return register_dataclass(dataclasses.dataclass(frozen=True, kw_only=True)(dataclass_type))
+
+
+def register_dataclass[T](dataclass_type: type[T]) -> type[T]:
+    """Modification to `jax.tree_util.register_dataclass` to detect static fields via annotations.
+
+    ## Example
+
+    >>> import jax
+    >>> from dataclasses import dataclass, field
+    >>> from scaling_pqn.utils import Static
+    ...
+    >>> @register_dataclass
+    ... @dataclass
+    ... class MyStruct:
+    ...   x: jax.Array  # defaults to non-static data field
+    ...   y: jax.Array  # defaults to non-static data field
+    ...   op: Static[str] = field(metadata=dict(static=True))  # marked as static meta field.
+    ...
+    >>> m = MyStruct(x=jnp.ones(3), y=jnp.arange(3), op='add')
+    >>> m
+    MyStruct(x=Array([1., 1., 1.], dtype=float32), y=Array([0, 1, 2], dtype=int32), op='add')
+
+    Raises:
+        TypeError: _description_
+
+    Returns:
+        _type_: _description_
+    """
+    if not dataclasses.is_dataclass(dataclass_type):
+        raise TypeError(
+            f"{dataclass_type} is not a dataclass. Make sure to use this above the `dataclasses.dataclass` decorator or on a dataclass."
+        )
+    annotations = typing.get_type_hints(dataclass_type, include_extras=True)
+    static_fields: list[str] = [
+        field_name
+        for field_name, field_type in annotations.items()
+        if is_annotated_static(field_type)
+    ]
+    data_fields = [k for k in annotations if k not in static_fields]
+    return jax.tree_util.register_dataclass(
+        dataclass_type, meta_fields=static_fields, data_fields=data_fields
+    )
 
 
 # @jax.custom_batching.custom_vmap

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import typing
 from functools import partial
-from typing import Any, Union
+from typing import Any
 
 import chex
 import jax
@@ -17,13 +17,26 @@ if typing.TYPE_CHECKING:
     )
 
 
-class GymnaxWrapper(object):
+# idea: make this a frozen dataclass.
+
+
+class GymnaxWrapper:
     """Base class for Gymnax wrappers."""
 
-    def __init__(
-        self, env: CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset | LogWrapper
-    ):
+    def __init__(self, env: CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset | GymnaxWrapper):
         self._env = env
+        self._env.observation_space
+
+    def action_space(self, params: EnvParams | None = None):
+        return self._env.action_space(params)
+
+    def observation_space(self, params: EnvParams | None = None):
+        # note: the craftax envs actually ignore the value of this argument.
+        return self._env.observation_space(params or self.default_params)
+
+    @property
+    def default_params(self) -> EnvParams:
+        return self._env.default_params
 
     # provide proxy access to regular attributes of wrapped object
     def __getattr__(self, name):
@@ -86,18 +99,14 @@ class AutoResetEnvWrapper(GymnaxWrapper):
         params: EnvParams | None = None,
     ):
         rng, _rng = jax.random.split(rng)
-        obs_st, state_st, reward, done, info = self._env.step(
-            _rng, state, action, params
-        )
+        obs_st, state_st, reward, done, info = self._env.step(_rng, state, action, params)
 
         rng, _rng = jax.random.split(rng)
         obs_re, state_re = self._env.reset(_rng, params)
 
         # Auto-reset environment based on termination
         def auto_reset(done, state_re, state_st, obs_re, obs_st):
-            state = jax.tree.map(
-                lambda x, y: jax.lax.select(done, x, y), state_re, state_st
-            )
+            state = jax.tree.map(lambda x, y: jax.lax.select(done, x, y), state_re, state_st)
             obs = jax.lax.select(done, obs_re, obs_st)
 
             return obs, state
@@ -117,7 +126,7 @@ class OptimisticResetVecEnvWrapper(GymnaxWrapper):
 
     def __init__(
         self,
-        env: "CraftaxSymbolicEnvNoAutoReset | LogWrapper",
+        env: CraftaxSymbolicEnvNoAutoReset | LogWrapper,
         num_envs: int,
         reset_ratio: int,
     ):
@@ -125,9 +134,7 @@ class OptimisticResetVecEnvWrapper(GymnaxWrapper):
 
         self.num_envs = num_envs
         self.reset_ratio = reset_ratio
-        assert num_envs % reset_ratio == 0, (
-            "Reset ratio must perfectly divide num envs."
-        )
+        assert num_envs % reset_ratio == 0, "Reset ratio must perfectly divide num envs."
         self.num_resets = self.num_envs // reset_ratio
 
         self.reset_fn = jax.vmap(self._env.reset, in_axes=(0, None))
@@ -173,9 +180,7 @@ class OptimisticResetVecEnvWrapper(GymnaxWrapper):
 
         # Auto-reset environment based on termination
         def auto_reset(done, state_re, state_st, obs_re, obs_st):
-            state = jax.tree.map(
-                lambda x, y: jax.lax.select(done, x, y), state_re, state_st
-            )
+            state = jax.tree.map(lambda x, y: jax.lax.select(done, x, y), state_re, state_st)
             obs = jax.lax.select(done, obs_re, obs_st)
 
             return state, obs
@@ -212,12 +217,10 @@ class LogWrapper(GymnaxWrapper):
         self,
         key: chex.PRNGKey,
         state: LogEnvState,
-        action: Union[int, float],
+        action: int | float,
         params: EnvParams | None = None,
     ):
-        obs, env_state, reward, done, info = self._env.step(
-            key, state.env_state, action, params
-        )
+        obs, env_state, reward, done, info = self._env.step(key, state.env_state, action, params)
         new_episode_return = state.episode_returns + reward
         new_episode_length = state.episode_lengths + 1
         state = LogEnvState(

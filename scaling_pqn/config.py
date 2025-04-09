@@ -1,43 +1,47 @@
 import dataclasses
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, overload
+
+from xtils.jitpp import Static
+
+from scaling_pqn.utils import register_dataclass
 
 
+@register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class NewConfig:
-    SEED: int
-    NUM_SEEDS: int
-    TOTAL_TIMESTEPS: int
-    NUM_STEPS: int
-    NUM_ENVS: int
-    TOTAL_TIMESTEPS_DECAY: int
-    NUM_ENVS: int
-    NUM_MINIBATCHES: int
-    NUM_EPOCHS: int
-    ENV_NAME: str
+class Config:
+    SEED: Static[int]
+    NUM_SEEDS: Static[int]
+    TOTAL_TIMESTEPS: Static[int]
+    NUM_STEPS: Static[int]
+    NUM_ENVS: Static[int]
+    TOTAL_TIMESTEPS_DECAY: Static[int]
+    NUM_MINIBATCHES: Static[int]
+    NUM_EPOCHS: Static[int]
+    ENV_NAME: Static[str]
     EPS_START: float
     EPS_FINISH: float
-    EPS_DECAY: float
+    EPS_DECAY: Static[float]
     EPS_TEST: float
     LR: float
-    NORM_TYPE: Literal["layer_norm", "batch_norm"] | None
+    NORM_TYPE: Static[Literal["layer_norm", "batch_norm"] | None]
     NORM_INPUT: bool
-    TEST_NUM_ENVS: int
+    TEST_NUM_ENVS: Static[int]
     TEST_INTERVAL: float
     MAX_GRAD_NORM: float
     LAMBDA: float
     GAMMA: float
     REW_SCALE: float
-    ENTITY: str
-    PROJECT: str
-    WANDB_MODE: Literal["disabled", "online", "offline"]
-    ALG_NAME: str
-    SAVE_PATH: str
-    WANDB_LOG_ALL_SEEDS: bool
+    ENTITY: Static[str]
+    PROJECT: Static[str]
+    WANDB_MODE: Static[Literal["disabled", "online", "offline"]]
+    ALG_NAME: Static[str]
+    SAVE_PATH: Static[str]
+    WANDB_LOG_ALL_SEEDS: Static[bool]
 
     # Fields specificic to this file (compared to pqn_gymnax)
-    USE_OPTIMISTIC_RESETS: bool
-    MEMORY_WINDOW: int
+    USE_OPTIMISTIC_RESETS: Static[bool]
+    MEMORY_WINDOW: Static[int]
 
     # todo: move these out of here.
     OPTIMISTIC_RESET_RATIO: int
@@ -49,12 +53,50 @@ class NewConfig:
     NORM_INPUT: bool = False
     ADD_LAST_ACTION: int = False
 
-    LR_LINEAR_DECAY: bool = False
-    LOG_ACHIEVEMENTS: bool = False
-    TEST_DURING_TRAINING: bool = False
+    LR_LINEAR_DECAY: Static[bool] = False
+    LOG_ACHIEVEMENTS: Static[bool] = False
+    TEST_DURING_TRAINING: Static[bool] = False
+
+    def __post_init__(self):
+        assert (self.NUM_STEPS * self.NUM_ENVS) % self.NUM_MINIBATCHES == 0, (
+            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+        )
+
+    @property
+    def NUM_UPDATES(self) -> int:
+        # NOTE: slightly different from the original that does a // b // c
+        return int(self.TOTAL_TIMESTEPS // (self.NUM_ENVS * self.NUM_STEPS))
+
+    @property
+    def NUM_UPDATES_DECAY(self) -> int:
+        return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
+
+    @overload
+    def get[T](self, key: str) -> Any: ...
+
+    @overload
+    def get[T](self, key: str, default: T) -> T: ...
+    def get[T](
+        self, key: str, default: T | dataclasses._MISSING_TYPE = dataclasses.MISSING
+    ) -> T | Any:
+        if default is dataclasses.MISSING:
+            return getattr(self, key)
+        return getattr(self, key, default)
+
+    def __getitem__(self, key: str):
+        return getattr(self, key)
+
+    def keys(self):
+        return dataclasses.asdict(self).keys()
+
+    def values(self):
+        return dataclasses.asdict(self).values()
+
+    def items(self):
+        return dataclasses.asdict(self).items()
 
 
-baseline = NewConfig(
+baseline = Config(
     # experiment params
     NUM_SEEDS=1,
     SEED=0,
@@ -106,7 +148,7 @@ baseline = NewConfig(
 
 
 def get_config():
-    return NewConfig(
+    return Config(
         # experiment params
         NUM_SEEDS=1,
         SEED=0,
