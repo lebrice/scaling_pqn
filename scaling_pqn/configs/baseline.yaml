@@ -6,21 +6,13 @@ SEED: 0
 HYP_TUNE: False
 
 # wandb params
-# WANDB_MODE: "offline" # set to online to activate wandb
+WANDB_MODE: "disabled" # set to online to activate wandb
 ENTITY: ""
-PROJECT: "scaling_pqn"
-WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separately
+PROJECT: ""
+WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
 
 # where to save the params (if None, will not save)
-# SAVE_PATH: "./models"
-SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${hydra:job.override_dirname}}
-
-hydra:
-  run:
-    dir: ${SAVE_PATH}
-  sweep:
-    dir: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_ARRAY_JOB_ID}
-    subdir: ${oc.env:SLURM_ARRAY_TASK_ID}
+SAVE_PATH: "./models"
 
 ALG_NAME: "pqn_rnn"
 TOTAL_TIMESTEPS: 1e9
@@ -32,7 +24,7 @@ EPS_START: 1.
 EPS_FINISH: 0.005
 EPS_DECAY: 0.1 # ratio of total updates
 NUM_MINIBATCHES: 4 # minibatches per epoch
-NUM_EPOCHS: 4 # updates per epoch
+NUM_EPOCHS: 4 # minibatches per epoch
 NORM_INPUT: True
 NORM_TYPE: "batch_norm" # layer_norm or batch_norm
 HIDDEN_SIZE: 512

@@ -22,6 +22,7 @@ import dataclasses
 import functools
 import logging
 import os
+import sys
 import time
 import typing
 import warnings
@@ -40,14 +41,13 @@ from typing import (
 import chex
 import einops
 import flax.core.frozen_dict
-import flax.jax_utils
 import flax.struct
 import hydra
+import hydra_zen
+import hydra_zen.typing
 import jax
 import jax.distributed
 import jax.experimental
-import jax.experimental.mesh_utils
-import jax.experimental.multihost_utils
 import jax.experimental.shard_map
 import jax.numpy as jnp
 import numpy as np
@@ -57,15 +57,12 @@ import orbax.checkpoint as ocp
 import rich.logging
 import rich.syntax
 import rich.text
-import wandb
 import yaml
-from craftax.craftax_env import make_craftax_env_from_name
 from flax.core.frozen_dict import FrozenDict
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
 from hydra.conf import HydraConf
 from hydra.core.hydra_config import HydraConfig
-from jax._src.distributed import initialize as jax_distributed_initialize
 from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from omegaconf import OmegaConf
@@ -74,13 +71,14 @@ from safetensors.flax import load_file, save_file
 from typing_extensions import NotRequired
 from xtils.jitpp import Donate, Static, jit
 
+import wandb
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
-    LogWrapper,
     OptimisticResetVecEnvWrapper,
 )
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.slurm_env import SlurmDistributedEnv
+from scaling_pqn.utils import scan_with_progress
 
 if typing.TYPE_CHECKING:
     # Importing these loads textures and stuff with Jax.
@@ -102,6 +100,8 @@ logger = logging.getLogger(__name__)
 
 SCRATCH = Path(os.environ["SCRATCH"])
 omegaconf.OmegaConf.register_new_resolver("eval", ast.literal_eval)
+omegaconf.OmegaConf.register_new_resolver("min", min)
+omegaconf.OmegaConf.register_new_resolver("max", max)
 
 
 if "SLURM_JOB_ID" in os.environ:
@@ -191,7 +191,27 @@ class Results(TypedDict):
     test_metrics: dict[str, jax.Array]
 
 
+type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
+type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
+
+from gymnax.environments.environment import Environment, TEnvParams, TEnvState  # noqa
+
+type WrapperFn[Env: Environment] = Callable[[Env], Environment]
+
+
+@dataclasses.dataclass(frozen=True)
+class EnvConfig:
+    base_env: HydraConfigFor[Environment]
+
+    common_wrappers: dict[int, HydraPartialConfigFor[Callable[[Environment], Environment]]]
+
+    train_wrappers: dict[int, HydraPartialConfigFor[Callable[[Environment], Environment]]]
+    test_wrappers: dict[int, HydraPartialConfigFor[Callable[[Environment], Environment]]]
+
+
 class Config(TypedDict):
+    env: EnvConfig
+
     SEED: int
     NUM_SEEDS: int
     TOTAL_TIMESTEPS: int
@@ -241,7 +261,7 @@ class Config(TypedDict):
 def main(dict_config: omegaconf.DictConfig):
     _config_dict = OmegaConf.to_container(dict_config, resolve=True)
     assert isinstance(_config_dict, dict)
-    _config = FrozenDict(_config_dict)
+    _config = _config_dict
     config: Config = typing.cast(Config, _config)
 
     # save_path = Path(config["SAVE_PATH"])
@@ -249,7 +269,7 @@ def main(dict_config: omegaconf.DictConfig):
     if SLURM_ENV:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
         task_gpus = list(range(SLURM_ENV.gpus_per_task))
-        jax_distributed_initialize(local_device_ids=task_gpus)
+        jax.distributed.initialize(local_device_ids=task_gpus)
     else:
         setup_logging(0, 1, log_level)
         task_gpus = None
@@ -266,11 +286,6 @@ def main(dict_config: omegaconf.DictConfig):
     # doesn't quite work in Jax.
 
     print("Starting.")
-    # Note: the import needs to be done here, because it loads textures and such using jax.
-    from craftax.craftax.envs.craftax_symbolic_env import (
-        CraftaxSymbolicEnv,
-        CraftaxSymbolicEnvNoAutoReset,
-    )
 
     if jax.process_index() == 0:
         if SLURM_ENV:
@@ -284,6 +299,7 @@ def main(dict_config: omegaconf.DictConfig):
     rng = jax.random.key(config["SEED"])
 
     wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get())
+
     # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
 
@@ -294,11 +310,12 @@ def main(dict_config: omegaconf.DictConfig):
 
     # todo: Would like to remove this "optimistic resets" wrapper, since it would make the code much simpler
     # and give us explicit control over the vmapping of step/reset.
-    base_env = make_craftax_env_from_name(
-        config["ENV_NAME"], auto_reset=not config["USE_OPTIMISTIC_RESETS"]
+    train_env, train_env_params, test_env, test_env_params = make_envs(
+        hydra_zen.instantiate(config["env"], _recursive_=False)
     )
-    assert isinstance(base_env, CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset)
-    env_params = base_env.default_params
+    # make_craftax_env_from_name(config["ENV_NAME"], auto_reset=not config["USE_OPTIMISTIC_RESETS"])
+    # assert isinstance(base_env, CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset)
+    # env_params = base_env.default_params
 
     # TODO: Disabling multiple seeds for now, to make it simpler to learn how to distribute
     # this across devices.
@@ -307,14 +324,29 @@ def main(dict_config: omegaconf.DictConfig):
     train_fn = functools.partial(
         train,
         config=FrozenDict(config),  # type: ignore
-        base_env=base_env,
-        env_params=env_params,
+        train_env=train_env,
+        train_env_params=train_env_params,
+        test_env=test_env,
+        test_env_params=test_env_params,
     )
-    if config["NUM_SEEDS"] > 1:
-        rngs = jax.random.split(rng, config["NUM_SEEDS"])
-        train_fn = jax.vmap(train_fn, axis_name="seeds")
-    else:
-        rngs = rng
+    seeds_per_gpu = config["NUM_SEEDS"]
+
+    mesh = jax.make_mesh((jax.device_count(),), ("seed",))
+
+    train_fn = jax.vmap(train_fn, axis_name="seeds")
+
+    train_fn = shard_map(
+        train_fn, mesh=mesh, in_specs=PartitionSpec("seed"), out_specs=PartitionSpec("seed")
+    )
+    # Create a different RNG for each run
+    rngs = jax.random.split(rng, mesh.size * seeds_per_gpu)
+    # rngs = jnp.reshape(rngs, (jax.device_count() // gpus_per_run, seeds_per_gpu))
+
+    # if num_seeds := config["NUM_SEEDS"] > 1:
+    #     rngs = jax.random.split(rng, num_seeds)
+    #     train_fn = jax.vmap(train_fn, axis_name="seeds")
+    # else:
+    #     rngs = rng
 
     logger.info("starting to JIT the train_fn.")
     t0 = time.time()
@@ -322,7 +354,10 @@ def main(dict_config: omegaconf.DictConfig):
     logger.info(f"Took {time.time() - t0} to JIT the train_fn.")
 
     _start = time.time()
-    outs: Results = jax.block_until_ready(train_fn(rngs))
+
+    outs: Results = train_fn(rngs)
+    outs = jax.block_until_ready(outs)
+
     time_taken = time.time() - _start
     logger.info(f"Took {time_taken} seconds to complete.")
     n_steps_done = outs["runner_state"].train_state.timesteps
@@ -346,6 +381,38 @@ def main(dict_config: omegaconf.DictConfig):
     # print(jax.tree.map(jnp.shape, mean_metrics))
 
     jax.distributed.shutdown()
+
+
+def make_envs(env_config: EnvConfig):
+    train_env = hydra_zen.instantiate(env_config.base_env)
+    test_env = hydra_zen.instantiate(env_config.base_env)
+    # train_wrappers = env_config.pop("train_wrappers", {})
+    # test_wrappers = env_config.pop("test_wrappers", {})
+
+    for _wrapper_key, wrapper_config in sorted(env_config.common_wrappers.items()):
+        common_wrapper_fn = hydra_zen.instantiate(wrapper_config)
+        logger.info(
+            f"Applying wrapper (key={_wrapper_key}) {common_wrapper_fn} to both train and test envs."
+        )
+        train_env = common_wrapper_fn(train_env)
+        test_env = common_wrapper_fn(test_env)
+
+    for wrapper_index_key, wrapper_config in sorted(env_config.train_wrappers.items()):
+        wrapper_partial = hydra.utils.instantiate(wrapper_config)
+        assert isinstance(wrapper_partial, functools.partial), wrapper_partial
+        logger.info(f"Applying wrapper (key={wrapper_index_key}) {wrapper_partial} to Train env.")
+        train_env = wrapper_partial(train_env)
+
+    for wrapper_index_key, wrapper_config in sorted(env_config.test_wrappers.items()):
+        wrapper_partial = hydra.utils.instantiate(wrapper_config)
+        assert isinstance(wrapper_partial, functools.partial), wrapper_partial
+        logger.info(f"Applying wrapper (key={wrapper_index_key}) {wrapper_partial} to test env.")
+        test_env = wrapper_partial(test_env)
+
+    # Would be nice to also change those, actually.
+    train_env_params = train_env.default_params
+    test_env_params = test_env.default_params
+    return train_env, train_env_params, test_env, test_env_params
 
 
 def get_distributed_testing_fn(
@@ -399,7 +466,7 @@ per_device = PartitionSpec("batch")
 replicated = PartitionSpec()
 
 
-def get_distributed_train_epoch_fn(
+def get_train_epoch_fn(
     mesh: Static[Mesh],
     env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
     network: Static[RNNQNetwork],
@@ -413,9 +480,24 @@ def get_distributed_train_epoch_fn(
     reward_scaling_coefficient: Static[float],
     num_epochs: Static[int],
 ):
-    @jit
-    @functools.partial(
-        shard_map,
+    train_epoch_fn = functools.partial(
+        distributed_train_epoch,
+        # carry,
+        # epoch,
+        env=env,
+        network=network,
+        env_params=env_params,
+        eps_scheduler=eps_scheduler,
+        num_steps_per_env=num_steps_per_env,
+        num_envs=num_envs,
+        num_minibatches=num_minibatches,
+        gamma=gamma,
+        lambda_=lambda_,
+        reward_scaling_coefficient=reward_scaling_coefficient,
+        num_epochs=num_epochs,
+    )
+    return shard_map(
+        train_epoch_fn,
         mesh=mesh,
         in_specs=(
             RunnerState(
@@ -435,72 +517,88 @@ def get_distributed_train_epoch_fn(
         ),
         check_rep=False,  # get weird error with scan input / output sharding being different?
     )
-    def distributed_train_epoch(
-        carry: RunnerState,
-        epoch: jax.Array,
-    ):
-        train_state, exploration_state, rng = carry
-        assert rng.shape == (1,)  # shard_map does this.
+
+
+@jit
+def distributed_train_epoch(
+    carry: RunnerState,
+    epoch: jax.Array,
+    *,
+    network: Static[RNNQNetwork],
+    num_envs: Static[int],
+    num_steps_per_env: Static[int],
+    num_minibatches: Static[int],
+    gamma: float,
+    lambda_: float,
+    env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
+    env_params: EnvParams,
+    eps_scheduler: Static[optax.Schedule],
+    num_epochs: Static[int],
+    reward_scaling_coefficient: float,
+):
+    train_state, exploration_state, rng = carry
+    if rng.shape == (1,):
+        # shard_map does this.
         rng = rng[0]
+    jax.debug.print("rng: {}", rng)
+    rng, actor_rng, env_rng = jax.random.split(rng, 3)
+    (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
+        (train_state, exploration_state),
+        epoch,
+        env_base_rng=env_rng,
+        actor_base_rng=actor_rng,
+        num_envs=num_envs,
+        num_steps_per_env=num_steps_per_env,
+        network=network,
+        num_minibatches=num_minibatches,
+        gamma=gamma,
+        lambda_=lambda_,
+        env=env,
+        env_params=env_params,
+        eps_scheduler=eps_scheduler,
+        num_epochs=num_epochs,
+        reward_scaling_coefficient=reward_scaling_coefficient,
+    )
+    returned_episode = infos["returned_episode"]
+    assert isinstance(returned_episode, jax.Array)
 
-        rng, actor_rng, env_rng = jax.random.split(rng, 3)
-        (new_train_state, exploration_state), (loss, qvals, infos) = train_epoch(
-            (train_state, exploration_state),
-            epoch,
-            env_base_rng=env_rng,
-            actor_base_rng=actor_rng,
-            num_envs=num_envs,
-            num_steps_per_env=num_steps_per_env,
-            network=network,
-            num_minibatches=num_minibatches,
-            gamma=gamma,
-            lambda_=lambda_,
-            env=env,
-            env_params=env_params,
-            eps_scheduler=eps_scheduler,
-            num_epochs=num_epochs,
-            reward_scaling_coefficient=reward_scaling_coefficient,
-        )
-        returned_episode = infos["returned_episode"]
-        assert isinstance(returned_episode, jax.Array)
+    metrics_to_sum = ["returned_episode", "timestep"]
+    # todo: Simplify
 
-        metrics_to_sum = ["returned_episode", "timestep"]
-        # todo: Simplify
+    mean_infos_from_completed_episodes = jax.tree.map(
+        lambda x: jnp.mean(x, where=returned_episode),
+        {k: v for k, v in infos.items() if k != "returned_episode"},
+    )
+    worker_metrics = {
+        "td_loss": loss.mean(),  # mean of the `NUM_MINIBATCHES` updates
+        "qvals": qvals.mean(),
+        "returned_episode": returned_episode.sum(),
+        **mean_infos_from_completed_episodes,
+    }
+    # jax.debug.print("rng: {} Loss {}", rng, loss)
+    # Some metrics shouldn't be averaged! They should be summed.
+    # for example `returned_episode`w
+    # todo: Check if the achievements should be averaged.
+    # todo: How to control wether to sync or not? We can't leave the pmean
+    # if not under shard_map!
+    summed_metrics = jax.lax.psum(
+        {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
+        axis_name="batch",
+    )
+    averaged_metrics = jax.lax.pmean(
+        {k: v for k, v in worker_metrics.items() if k not in metrics_to_sum},
+        axis_name="batch",
+    )
+    metrics = {**summed_metrics, **averaged_metrics}
 
-        mean_infos_from_completed_episodes = jax.tree.map(
-            lambda x: jnp.mean(x, where=returned_episode),
-            {k: v for k, v in infos.items() if k != "returned_episode"},
-        )
-        worker_metrics = {
-            "td_loss": loss.mean(),  # mean of the `NUM_MINIBATCHES` updates
-            "qvals": qvals.mean(),
-            "returned_episode": returned_episode.sum(),
-            **mean_infos_from_completed_episodes,
-        }
-        # jax.debug.print("rng: {} Loss {}", rng, loss)
-        # Some metrics shouldn't be averaged! They should be summed.
-        # for example `returned_episode`w
-        # todo: Check if the achievements should be averaged.
-        summed_metrics = jax.lax.psum(
-            {k: v for k, v in worker_metrics.items() if k in metrics_to_sum},
-            axis_name="batch",
-        )
-        averaged_metrics = jax.lax.pmean(
-            {k: v for k, v in worker_metrics.items() if k not in metrics_to_sum},
-            axis_name="batch",
-        )
-        metrics = {**summed_metrics, **averaged_metrics}
+    # TODO: Figure out why this isn't already the case
+    new_train_state = dataclasses.replace(
+        new_train_state,
+        timesteps=train_state.timesteps + num_steps_per_env * num_envs * jax.device_count(),
+    )
 
-        # TODO: Figure out why this isn't already the case
-        new_train_state = dataclasses.replace(
-            new_train_state,
-            timesteps=train_state.timesteps + num_steps_per_env * num_envs * jax.device_count(),
-        )
-
-        rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
-        return RunnerState(new_train_state, exploration_state, rng), metrics
-
-    return distributed_train_epoch
+    rng = jnp.expand_dims(rng, 0)  # for shard_map, seems to be necessary.
+    return RunnerState(new_train_state, exploration_state, rng), metrics
 
 
 def log_wandb(step: jax.Array, *stuff):
@@ -509,37 +607,30 @@ def log_wandb(step: jax.Array, *stuff):
 
 # todo: doubt that this `train` function could be jitted, and even so,
 # not sure if there's really a benefit in doing so.
-# @jit
+@jit
 def train(
     rng: chex.PRNGKey,  # global base rng (same on all nodes and tasks).
     config: Static[Config],
-    base_env: Static[CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset],
-    env_params: Static[EnvParams],
+    train_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
+    train_env_params: Static[EnvParams],
+    test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
+    test_env_params: Static[EnvParams],
 ) -> Results:
+    env = train_env
     num_envs: int = config["NUM_ENVS"]
     test_num_envs: int = config["TEST_NUM_ENVS"]
     num_steps_per_env: int = config["NUM_STEPS"]
 
     # Purely data-parallel for now.
-    mesh = jax.make_mesh((jax.device_count(),), ("batch"))
+    gpus_per_run = 1  # jax.device_count()
 
-    log_env = LogWrapper(base_env)
-
-    # TODO: really wish that we didn't have to use this. The code in there is pretty confusing.
-    if config["USE_OPTIMISTIC_RESETS"]:
-        env = OptimisticResetVecEnvWrapper(
-            log_env,
-            num_envs=num_envs,
-            reset_ratio=min(config["OPTIMISTIC_RESET_RATIO"], num_envs),
-        )
-        test_env = OptimisticResetVecEnvWrapper(
-            log_env,
-            num_envs=test_num_envs,
-            reset_ratio=min(config["OPTIMISTIC_RESET_RATIO"], test_num_envs),
-        )
-    else:
-        env = BatchEnvWrapper(log_env, num_envs=num_envs)
-        test_env = BatchEnvWrapper(log_env, num_envs=test_num_envs)
+    mesh = jax.make_mesh(
+        (
+            # jax.device_count() // gpus_per_run,  # idea, use shard-map to distribute the seeds over the gpus?
+            gpus_per_run,
+        ),
+        ("batch"),
+    )
 
     env_steps_per_loop_iteration = num_steps_per_env * num_envs * jax.device_count()
     total_timesteps = int(config["TOTAL_TIMESTEPS"])
@@ -568,7 +659,7 @@ def train(
 
     # INIT NETWORK AND OPTIMIZER
     network = RNNQNetwork(
-        action_dim=env.action_space(env_params).n,
+        action_dim=env.action_space(train_env_params).n,
         hidden_size=config.get("HIDDEN_SIZE", 128),
         num_layers=config.get("NUM_LAYERS", 2),
         num_rnn_layers=config.get("NUM_RNN_LAYERS", 1),
@@ -589,44 +680,52 @@ def train(
     train_state = create_agent(
         network_init_rng,
         env=env,
-        env_params=env_params,
+        env_params=train_env_params,
         max_grad_norm=config["MAX_GRAD_NORM"],
         network=network,
         lr=lr,
     )
+
     # Get the test metrics as the average of metrics on each device, with a different
     # RNG for action selection in the actor.
     # This is shard_mapped so each device has a different initial exploration_state
     # (just the initial obs and env_state)
-    exploration_state = shard_map(
-        lambda rng: ExplorationState.init(
-            rng[0],  # Each device gets a different key of shape (1,) so we need to unpack it.
+    def init_fn(rng: chex.PRNGKey):
+        if rng.shape == (1,):
+            # shard_map does this.
+            # Each device gets a different key of shape (1,) so we need to unpack it.
+            rng = rng[0]
+        return ExplorationState.init(
+            rng,
             env=env,
-            env_params=env_params,
+            env_params=train_env_params,
             network=network,
             num_envs=num_envs,
-        ),
-        mesh=mesh,
-        in_specs=per_device,
-        out_specs=per_device,
-        check_rep=False,
-    )(jax.random.split(rng, jax.device_count()))
+        )
+
+    exploration_state = init_fn(rng)
+    # exploration_state = shard_map(
+    #     init_fn, mesh=mesh, in_specs=per_device, out_specs=per_device, check_rep=False
+    # )(jax.random.split(rng, jax.device_count()))
 
     distributed_test_fn = get_distributed_testing_fn(
         mesh=mesh,
         network=network,
         test_env=test_env,
-        env_params=env_params,
+        env_params=test_env_params,
         total_test_steps=config["TEST_NUM_STEPS"],
         test_num_envs=test_num_envs,
         eps_test=config["EPS_TEST"],
     )
-
-    distributed_train_epoch = get_distributed_train_epoch_fn(
-        mesh=mesh,
+    # todo: fix this, don't shard_map over all devices for a single run..
+    # TODO: Add a "runs" dimension where nothing is reduced
+    distributed_train_epoch_fn = functools.partial(
+        distributed_train_epoch,
+        # carry,
+        # epoch,
         env=env,
         network=network,
-        env_params=env_params,
+        env_params=train_env_params,
         eps_scheduler=eps_scheduler,
         num_steps_per_env=num_steps_per_env,
         num_envs=num_envs,
@@ -659,7 +758,7 @@ def train(
     # )
 
     runner_state = RunnerState(train_state=train_state, expl_state=exploration_state, rng=rngs)
-    # todo: make this vmap-able as a callback somehow.
+    # todo: make this vmap-able as a callback somehow?
     # runner_state, config = _resume_if_checkpoint_exists(
     #     checkpoint_dir, checkpoint_manager, runner_state, config
     # )
@@ -678,8 +777,7 @@ def train(
             result_shape_dtypes=jax.ShapeDtypeStruct((), jnp.float32),
             vmap_method="sequential",
         )
-
-        runner_state, train_metrics = distributed_train_epoch(
+        runner_state, train_metrics = distributed_train_epoch_fn(
             runner_state,
             jnp.asarray(epoch),
         )
@@ -689,6 +787,7 @@ def train(
             result_shape_dtypes=jax.ShapeDtypeStruct((), jnp.float32),
             vmap_method="sequential",
         )
+        jax.debug.print("Time taken for iteration {}: {}", epoch, end_time - start_time)
         jax.experimental.io_callback(
             lambda *things: logger.info("Time taken for iteration {}: {}", *things),
             (),
@@ -767,18 +866,18 @@ def train(
     #         metrics=train_metrics,
     #     )
 
-    runner_state, train_metrics = jax.lax.scan(
+    runner_state, train_metrics = scan_with_progress(
         iteration,
         init=runner_state,
         xs=jnp.arange(current_epoch, num_epochs),
         length=num_epochs - current_epoch,
         # progress bar args:
-        # initial=current_epoch,
-        # total=num_epochs,
-        # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-        # unit_scale=env_steps_per_loop_iteration,
-        # unit="Environment steps",
-        # desc="Training...",
+        initial=current_epoch,
+        total=num_epochs,
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=env_steps_per_loop_iteration,
+        unit="Environment steps",
+        desc="Training...",
     )
     # todo: make this into a vmappable callback.
     # checkpoint_manager.save(
@@ -794,7 +893,9 @@ def train(
     actor_keys = jax.random.split(test_rng, jax.device_count())
     env_key = test_rng
     test_metrics = distributed_test_fn(train_state, env_key, actor_keys)
-    logger.info(f"Test Metrics: {test_metrics}")
+    jax.experimental.io_callback(
+        lambda metrics: logger.info("Test Metrics: {}", metrics), (), test_metrics
+    )
     jax.experimental.io_callback(
         wandb.log,
         (),
@@ -1570,14 +1671,17 @@ def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_confi
         # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
         name = save_dir.name
         id = save_dir.name
+        group = save_dir.name
     elif dist_env:
         name = f"{dist_env.job_id}_{dist_env.global_rank}"
         if hydra_config.job.config_name:
             name = f"{hydra_config.job.config_name}_{name}"
         id = f"{dist_env.job_id}_{dist_env.global_rank}"
+        group = str(dist_env.job_id)
     else:
         name = hydra_config.job.override_dirname
         id = None  # let wandb figure out the ID to use.
+        group = None
 
     tags = [
         config["ENV_NAME"].upper(),
@@ -1601,12 +1705,12 @@ def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_confi
         tags=tags,
         name=name,
         id=id,
-        group=str(dist_env.job_id),
+        group=group,
         # mode=config["WANDB_MODE"],
         # todo: use a flattened config with '.' as separator.
         config=dict(
             **{k: v for k, v in config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
-            dist_env=dataclasses.asdict(dist_env),
+            dist_env=dataclasses.asdict(dist_env) if dist_env else None,
             effective_num_envs=effective_num_envs,
             effective_batch_size=effective_batch_size,
         ),

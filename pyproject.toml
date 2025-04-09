@@ -3,7 +3,7 @@ name = "scaling_pqn"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.10, <=3.12"
+requires-python = ">=3.10, <=3.13"
 dependencies = [
     "chex>=0.1.86",
     "craftax>=1.4.5",
@@ -22,9 +22,7 @@ dependencies = [
     "wandb>=0.19.7",
     "xtils>=0.1.0",
     "distrax>=0.1.5",
-    "tensorflow>=2.19.0",
-    "clu>=0.0.12",
-    "jax[cuda12]>=0.5.2",
+    "jax[cuda12]>=0.5.3",
 ]
 
 [project.optional-dependencies]
@@ -34,10 +32,6 @@ dependencies = [
 [tool.uv.sources]
 xtils = [{ git = "https://github.com/jessefarebro/xtils" }]
 
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
 
 [build-system]
 requires = ["hatchling"]
