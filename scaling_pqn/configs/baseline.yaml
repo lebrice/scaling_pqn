@@ -1,3 +1,5 @@
+_target_: scaling_pqn.config.Config
+
 # experiment params
 NUM_SEEDS: 1
 SEED: 0

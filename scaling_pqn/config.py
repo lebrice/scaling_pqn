@@ -31,7 +31,6 @@ class Config:
     MAX_GRAD_NORM: float
     LAMBDA: float
     GAMMA: float
-    REW_SCALE: float
     ENTITY: Static[str]
     PROJECT: Static[str]
     WANDB_MODE: Static[Literal["disabled", "online", "offline"]]
@@ -47,6 +46,8 @@ class Config:
     OPTIMISTIC_RESET_RATIO: int
     TEST_NUM_STEPS: int
 
+    REW_SCALE: float = 1.0
+    # network options:
     HIDDEN_SIZE: int = 128
     NUM_LAYERS: int = 2
     NUM_RNN_LAYERS: int = 1
@@ -121,6 +122,7 @@ baseline = Config(
     EPS_DECAY=0.1,  # ratio of total updates
     NUM_MINIBATCHES=4,  # minibatches per epoch
     NUM_EPOCHS=4,  # minibatches per epoch
+    # Network-related options:
     NORM_INPUT=True,
     NORM_TYPE="batch_norm",  # layer_norm or batch_norm
     HIDDEN_SIZE=512,

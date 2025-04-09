@@ -3,26 +3,27 @@ This script uses BatchRenorm for more effective batch normalization in long trai
 """
 
 import copy
+import dataclasses
 import os
+import sys
 import time
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple, TypedDict
 
 import chex
-import craftax
-import craftax.craftax
-import craftax.craftax.craftax_state
-import craftax.craftax_env
 import hydra
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import rich
+import rich.pretty
 from craftax.craftax_env import make_craftax_env_from_name
 from craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
 from gymnax import EnvParams, EnvState
+from hydra.core.config_store import ConfigStore
 from omegaconf import OmegaConf
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static
@@ -30,18 +31,23 @@ from xtils.jitpp import Static
 import wandb
 from scaling_pqn.config import Config
 from scaling_pqn.networks.rnn import RNNQNetwork
+from scaling_pqn.utils import register_dataclass, scan_with_progress
+
+cs = ConfigStore.instance()
+# cs.store("base_config", Config)
 
 
-@chex.dataclass(frozen=True)
+@register_dataclass
+@dataclasses.dataclass(frozen=True)
 class Transition:
-    last_hs: chex.Array
-    obs: chex.Array
-    action: chex.Array
-    reward: chex.Array
+    last_hs: list[tuple[jax.Array, jax.Array]]
+    obs: jax.Array
+    action: jax.Array
+    reward: jax.Array
     done: chex.Array
     last_done: chex.Array
-    last_action: chex.Array
-    q_vals: chex.Array
+    last_action: jax.Array
+    q_vals: jax.Array
 
 
 class CustomTrainState(TrainState):
@@ -51,24 +57,58 @@ class CustomTrainState(TrainState):
     grad_steps: int = 0
 
 
-def _num_updates_decay(config: Config) -> int:
-    return config["TOTAL_TIMESTEPS_DECAY"] // config["NUM_STEPS"] // config["NUM_ENVS"]
+class ExplorationState(NamedTuple):
+    hs: list[tuple[jax.Array, jax.Array]]
+    obs: jax.Array
+    done: jax.Array
+    action: jax.Array
+    env_state: EnvState
+    # rng: chex.PRNGKey
+
+    @classmethod
+    def init(
+        cls,
+        env_key: chex.PRNGKey,
+        env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
+        env_params: Static[EnvParams],
+        network: Static[RNNQNetwork],
+        num_envs: Static[int],
+    ):
+        # rng, env_key = jax.random.split(rng)
+        _initial_obs, _initial_env_state = env.reset(env_key, env_params)
+        return ExplorationState(
+            hs=network.initialize_carry(num_envs),
+            obs=_initial_obs,
+            done=jnp.zeros((num_envs), dtype=bool),
+            action=jnp.zeros((num_envs), dtype=int),
+            env_state=_initial_env_state,
+            # rng=rng,
+        )
 
 
-def _num_updates(config: Config) -> int:
-    return config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
+class Metrics(TypedDict):
+    td_loss: jax.Array
+    qvals: jax.Array
+    discount: jax.Array
+    returned_episode: jax.Array
+    returned_episode_lengths: jax.Array
+    returned_episode_returns: jax.Array
+    timestep: jax.Array
+
+
+class RunnerState(NamedTuple):
+    train_state: CustomTrainState
+    memory_transitions: Transition  # (removed)
+    expl_state: ExplorationState
+    test_metrics: dict | None  # why is this in here?
+    rng: chex.PRNGKey
 
 
 def make_train(config: Config):
     # config["NUM_UPDATES"] = config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
-    # num_updates = config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
-    # num_updates_decay = (
-    #     config["TOTAL_TIMESTEPS_DECAY"] // config["NUM_STEPS"] // config["NUM_ENVS"]
-    # )
     # config["NUM_UPDATES_DECAY"] = (
     #     config["TOTAL_TIMESTEPS_DECAY"] // config["NUM_STEPS"] // config["NUM_ENVS"]
     # )
-
     assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
         "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
     )
@@ -115,10 +155,10 @@ def train(
 
     original_rng = rng[0] if rng.shape != () else rng
     eps_scheduler = optax.linear_schedule(
-        config["EPS_START"],
-        config["EPS_FINISH"],
+        config.EPS_START,
+        config.EPS_FINISH,
         # (config["EPS_DECAY"]) * config["NUM_UPDATES_DECAY"],
-        (config["EPS_DECAY"]) * config.NUM_UPDATES_DECAY,
+        int(config.EPS_DECAY * config.NUM_UPDATES_DECAY),
     )
 
     lr_scheduler = optax.linear_schedule(
@@ -148,7 +188,7 @@ def train(
         env_params=env_params,
         network=network,
         lr=lr,
-        max_grad_norm=config["MAX_GRAD_NORM"],
+        max_grad_norm=config.MAX_GRAD_NORM,
     )
 
     # TRAINING LOOP
@@ -164,34 +204,45 @@ def train(
     )
 
     rng, _rng = jax.random.split(rng)
-    obs, env_state = env.reset(_rng, env_params)
-    init_dones = jnp.zeros((config["NUM_ENVS"]), dtype=bool)
-    init_action = jnp.zeros((config["NUM_ENVS"]), dtype=int)
-    init_hs = network.initialize_carry(config["NUM_ENVS"])
-    expl_state = (init_hs, obs, init_dones, init_action, env_state)
+    # obs, env_state = env.reset(_rng, env_params)
+    # init_dones = jnp.zeros((config.NUM_ENVS), dtype=bool)
+    # init_action = jnp.zeros((config.NUM_ENVS), dtype=int)
+    # init_hs = network.initialize_carry(config.NUM_ENVS)
+    # expl_state = (init_hs, obs, init_dones, init_action, env_state)
+    expl_state = ExplorationState.init(
+        _rng, env=env, env_params=env_params, network=network, num_envs=config.NUM_ENVS
+    )
 
     # step randomly to have the initial memory window
     rng, _rng = jax.random.split(rng)
-    (*expl_state, rng), memory_transitions = jax.lax.scan(
-        lambda *expl_state_and_rng: _random_step(
-            *expl_state_and_rng,
+
+    (expl_state, rng), memory_transitions = scan_with_progress(
+        lambda expl_state_and_rng, _update_index: _random_step(
+            expl_state_and_rng,
+            _update_index,
             train_state=train_state,
             env=env,
             env_params=env_params,
             network=network,
             config=config,
         ),
-        (*expl_state, _rng),
-        None,
-        config["MEMORY_WINDOW"] + config["NUM_STEPS"],
+        init=(expl_state, _rng),
+        xs=jnp.arange(config.MEMORY_WINDOW + config.NUM_STEPS),
+        length=config.MEMORY_WINDOW + config.NUM_STEPS,
+        desc="Collecting initial random transitions",
     )
-    expl_state = tuple(expl_state)
 
     # train
     rng, _rng = jax.random.split(rng)
-    runner_state = (train_state, memory_transitions, expl_state, test_metrics, _rng)
+    runner_state = RunnerState(train_state, memory_transitions, expl_state, test_metrics, _rng)
 
-    runner_state, metrics = jax.lax.scan(
+    env_steps_per_loop_iteration = config["NUM_ENVS"] * config["NUM_STEPS"]
+    # todo: this doesn't include the other devices if we're in a device mesh though.
+    # if in_shard_map_context:
+    #     env_steps_per_loop_iteration = jax.lax.psum(env_steps_per_loop_iteration, axis_name="batch")
+    current_epoch = runner_state[0].timesteps // env_steps_per_loop_iteration
+
+    runner_state, metrics = scan_with_progress(
         lambda _runner_state, _update_index: _update_step(
             _runner_state,
             _update_index,
@@ -203,9 +254,16 @@ def train(
             eps_scheduler=eps_scheduler,
             original_rng=original_rng,
         ),
-        runner_state,
-        None,  # note: could also be jnp.arange(NUM_UDPATES)
-        config["NUM_UPDATES"],
+        init=runner_state,
+        xs=jnp.arange(current_epoch, config.NUM_UPDATES),
+        length=config["NUM_UPDATES"],
+        # progress bar args:
+        initial=current_epoch,
+        total=config["NUM_UPDATES"],
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=env_steps_per_loop_iteration,
+        unit="Environment steps",
+        desc="Training...",
     )
 
     return {"runner_state": runner_state, "metrics": metrics}
@@ -216,7 +274,7 @@ def get_test_metrics(
     train_state: CustomTrainState,
     rng: chex.PRNGKey,
     *,
-    config: Static[dict],
+    config: Config,
     network: Static[RNNQNetwork],
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
     env_params: Static[EnvParams],
@@ -224,70 +282,106 @@ def get_test_metrics(
     if not config.get("TEST_DURING_TRAINING", False):
         return None
 
-    def _greedy_env_step(step_state, _unused_step_index: jax.Array):
-        hs, last_obs, last_done, last_action, env_state, rng = step_state
-        rng, rng_a, rng_s = jax.random.split(rng, 3)
-        _obs = last_obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
-        _done = last_done[np.newaxis]  # (1 (dummy time), num_envs)
-        _last_action = last_action[np.newaxis]  # (1 (dummy time), num_envs)
-        new_hs, q_vals = network.apply(
-            {
-                "params": train_state.params,
-                "batch_stats": train_state.batch_stats,
-            },
-            hs,
-            _obs,
-            _done,
-            _last_action,
-            train=False,
-        )  # (num_envs, hidden_size), (1, num_envs, num_actions)
-        assert isinstance(q_vals, jax.Array)
-        q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
-        eps = jnp.full(config["TEST_NUM_ENVS"], config["EPS_TEST"])
-        new_action = jax.vmap(eps_greedy_exploration)(
-            jax.random.split(rng_a, config["TEST_NUM_ENVS"]), q_vals, eps
-        )
-        new_obs, new_env_state, reward, new_done, info = test_env.step(
-            _rng, env_state, new_action, env_params
-        )
-        step_state = (new_hs, new_obs, new_done, new_action, new_env_state, rng)
-        return step_state, info
-
     rng, _rng = jax.random.split(rng)
     init_obs, env_state = test_env.reset(_rng, env_params)
     init_done = jnp.zeros((config["TEST_NUM_ENVS"]), dtype=bool)
     init_action = jnp.zeros((config["TEST_NUM_ENVS"]), dtype=int)
     init_hs = network.initialize_carry(config["TEST_NUM_ENVS"])  # (n_envs, hs_size)
     step_state = (
-        init_hs,
-        init_obs,
-        init_done,
-        init_action,
-        env_state,
+        ExplorationState(init_hs, init_obs, init_done, init_action, env_state),
         _rng,
     )
-    step_state, infos = jax.lax.scan(_greedy_env_step, step_state, None, config["TEST_NUM_STEPS"])
+    step_state, infos = jax.lax.scan(
+        lambda expl_state_and_rng, _step_index: _greedy_env_step(
+            expl_state_and_rng,
+            _step_index,
+            config=config,
+            network=network,
+            train_state=train_state,
+            test_env=test_env,
+            env_params=env_params,
+        ),
+        init=step_state,
+        xs=jnp.arange(config.TEST_NUM_STEPS),
+        length=config.TEST_NUM_STEPS,
+    )
     # return mean of done infos
+    # todo: this `returned_episode` will always have a mean of 1 where it is non-zero
     done_infos = jax.tree.map(
-        lambda x: (x * infos["returned_episode"]).sum() / infos["returned_episode"].sum(),
+        lambda x: jnp.mean(x, where=infos["returned_episode"]),
         infos,
     )
     return done_infos
 
 
+# todo: understand why this is a different function (does basically the same as step_env no?)
+def _greedy_env_step(
+    step_state: tuple[ExplorationState, chex.PRNGKey],
+    _unused_step_index: jax.Array,
+    config: Config,
+    network: RNNQNetwork,
+    train_state: CustomTrainState,
+    test_env: OptimisticResetVecEnvWrapper | BatchEnvWrapper,
+    env_params: EnvParams,
+):
+    expl_state, rng = step_state
+    # hs, last_obs, last_done, last_action, env_state, rng = step_state
+    hs = expl_state.hs
+    last_obs = expl_state.obs
+    last_done = expl_state.done
+    last_action = expl_state.action
+    env_state = expl_state.env_state
+    rng, rng_a, rng_s = jax.random.split(rng, 3)
+    _obs = last_obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
+    _done = last_done[np.newaxis]  # (1 (dummy time), num_envs)
+    _last_action = last_action[np.newaxis]  # (1 (dummy time), num_envs)
+    new_hs, q_vals = network.apply(
+        {
+            "params": train_state.params,
+            "batch_stats": train_state.batch_stats,
+        },
+        hs,
+        _obs,
+        _done,
+        _last_action,
+        train=False,
+    )  # (num_envs, hidden_size), (1, num_envs, num_actions)
+    assert isinstance(q_vals, jax.Array)
+    q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
+
+    # Simplification:
+    # new_action = jax.vmap(test_env.action_space(env_params).sample)(
+    #     jax.random.split(rng_a, config.TEST_NUM_ENVS)
+    # )
+
+    eps = jnp.full(config.TEST_NUM_ENVS, config.EPS_TEST)
+    new_action = jax.vmap(eps_greedy_exploration)(
+        jax.random.split(rng_a, config["TEST_NUM_ENVS"]), q_vals, eps
+    )
+    # todo: there's a bug here with which rng seed is used.
+    new_obs, new_env_state, reward, new_done, info = test_env.step(
+        rng_s, env_state, new_action, env_params
+    )
+    step_state = ExplorationState(new_hs, new_obs, new_done, new_action, new_env_state), rng
+    return step_state, info
+
+
 # @jit
 def _random_step(
-    carry: tuple[Any, jax.Array, jax.Array, jax.Array, EnvState, chex.PRNGKey],
+    carry: tuple[ExplorationState, chex.PRNGKey],
     _unused_step_index: jax.Array,
     *,
     train_state: CustomTrainState,
     network: Static[RNNQNetwork],
-    config: Static[dict],
+    config: Config,
     env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
     env_params: Static[EnvParams],
 ):
-    hs, last_obs, last_done, last_action, env_state, rng = carry
+    expl_state, rng = carry
+    hs, last_obs, last_done, last_action, env_state = expl_state
     rng, rng_a, rng_s = jax.random.split(rng, 3)
+    assert isinstance(rng, jax.Array)
+
     _obs = last_obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
     _done = last_done[np.newaxis]  # (1 (dummy time), num_envs)
     _last_action = last_action[np.newaxis]  # (1 (dummy time), num_envs)
@@ -319,43 +413,49 @@ def _random_step(
         last_hs=hs,
         obs=last_obs,
         action=new_action,
-        reward=config.get("REW_SCALE", 1) * reward,
+        reward=config.REW_SCALE * reward,
         done=new_done,
         last_done=last_done,
         last_action=last_action,
         q_vals=q_vals,
     )
-    return (
-        new_hs,
-        new_obs,
-        new_done,
-        new_action,
-        new_env_state,
-        rng,
-    ), transition
+    expl_state = ExplorationState(
+        hs=new_hs,
+        obs=new_obs,
+        done=new_done,
+        action=new_action,
+        env_state=new_env_state,
+    )
+    return (expl_state, rng), transition
 
 
 # @jit
 def _update_step(
-    runner_state: tuple[CustomTrainState, Transition, tuple, dict, chex.PRNGKey],
+    runner_state: RunnerState,
     _unused_update_index: jax.Array,
     *,
     network: Static[RNNQNetwork],
-    config: Static[dict],
+    config: Config,
     eps_scheduler: Static[optax.Schedule],
     env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
     env_params: Static[EnvParams],
     original_rng: jax.Array,
-) -> tuple[tuple[CustomTrainState, Transition, tuple, dict, chex.PRNGKey], dict]:
-    train_state, memory_transitions, expl_state, test_metrics, rng = runner_state
+) -> tuple[RunnerState, Metrics]:
+    # train_state, memory_transitions, expl_state, test_metrics, rng = runner_state
+    train_state = runner_state.train_state
+    memory_transitions = runner_state.memory_transitions
+    expl_state = runner_state.expl_state
+    test_metrics = runner_state.test_metrics
+    rng = runner_state.rng
 
     # SAMPLE PHASE
     # step the env
     rng, _rng = jax.random.split(rng)
-    (*expl_state, rng), (transitions, infos) = jax.lax.scan(
-        lambda *expl_state_and_rng: _step_env(
-            *expl_state_and_rng,
+    (expl_state, rng), (transitions, infos) = jax.lax.scan(
+        lambda expl_state_and_rng, _unused_step_index: _step_env(
+            expl_state_and_rng,
+            _unused_step_index,
             train_state=train_state,
             env=env,
             env_params=env_params,
@@ -363,11 +463,10 @@ def _update_step(
             config=config,
             network=network,
         ),
-        (*expl_state, _rng),
-        None,
-        config["NUM_STEPS"],
+        init=(expl_state, _rng),
+        xs=jnp.arange(config.NUM_STEPS),
+        length=config.NUM_STEPS,
     )
-    expl_state = tuple(expl_state)
 
     train_state = train_state.replace(
         timesteps=train_state.timesteps + config["NUM_STEPS"] * config["NUM_ENVS"]
@@ -390,13 +489,13 @@ def _update_step(
             network=network,
             config=config,
         ),
-        (train_state, rng),
-        None,
-        config["NUM_EPOCHS"],
+        init=(train_state, rng),
+        xs=jnp.arange(config.NUM_EPOCHS),
+        length=config.NUM_EPOCHS,
     )
 
     train_state = train_state.replace(n_updates=train_state.n_updates + 1)
-    metrics = {
+    train_metrics = {
         "env_step": train_state.timesteps,
         "update_steps": train_state.n_updates,
         "grad_steps": train_state.grad_steps,
@@ -404,15 +503,15 @@ def _update_step(
         "qvals": qvals.mean(),
     }
     done_infos = jax.tree.map(
-        lambda x: (x * infos["returned_episode"]).sum() / infos["returned_episode"].sum(),
+        lambda x: jnp.mean(x, where=infos["returned_episode"]),
         infos,
     )
-    metrics.update(done_infos)
+    train_metrics.update(done_infos)
 
-    if config.get("TEST_DURING_TRAINING", False):
+    if config.TEST_DURING_TRAINING:
         rng, _rng = jax.random.split(rng)
         test_metrics = jax.lax.cond(
-            train_state.n_updates % int(config["NUM_UPDATES"] * config["TEST_INTERVAL"]) == 0,
+            train_state.n_updates % int(config.NUM_UPDATES * config.TEST_INTERVAL) == 0,
             lambda _: get_test_metrics(
                 train_state,
                 _rng,
@@ -424,31 +523,34 @@ def _update_step(
             lambda _: test_metrics,
             operand=None,
         )
-        metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
+        # metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
 
     # remove achievement metrics if not logging them
-    if not config.get("LOG_ACHIEVEMENTS", False):
-        metrics = {k: v for k, v in metrics.items() if "achievement" not in k.lower()}
+    if not config.LOG_ACHIEVEMENTS:
+        train_metrics = {k: v for k, v in train_metrics.items() if "achievement" not in k.lower()}
 
     # report on wandb if required
-    if config["WANDB_MODE"] != "disabled":
+    if config.WANDB_MODE != "disabled":
 
         def callback(metrics, original_rng):
             if config.get("WANDB_LOG_ALL_SEEDS", False):
                 metrics.update({f"rng{int(original_rng)}/{k}": v for k, v in metrics.items()})
             wandb.log(metrics, step=metrics["update_steps"])
 
-        jax.debug.callback(callback, metrics, original_rng)
+        jax.debug.callback(callback, train_metrics, original_rng)
+        jax.debug.callback(
+            callback, {f"test/{k}": v for k, v in test_metrics.items()}, original_rng
+        )
 
-    runner_state = (
-        train_state,
-        memory_transitions,
-        tuple(expl_state),
-        test_metrics,
-        rng,
+    runner_state = RunnerState(
+        train_state=train_state,
+        memory_transitions=memory_transitions,
+        expl_state=expl_state,
+        test_metrics=test_metrics,
+        rng=rng,
     )
 
-    return runner_state, None
+    return runner_state, train_metrics
 
 
 # @jit
@@ -458,7 +560,7 @@ def _learn_epoch(
     *,
     memory_transitions: Transition,
     network: Static[RNNQNetwork],
-    config: Static[dict],
+    config: Config,
 ):
     train_state, rng = carry
 
@@ -606,17 +708,23 @@ def _compute_targets(
 
 # @jit
 def _step_env(
-    carry: tuple[Any, jax.Array, jax.Array, jax.Array, EnvState, chex.PRNGKey],
+    carry: tuple[ExplorationState, chex.PRNGKey],
     _unused_step_index: jax.Array,
     *,
     train_state: CustomTrainState,
     env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
     env_params: Static[EnvParams],
     network: Static[RNNQNetwork],
-    config: Static[dict],
+    config: Config,
     eps_scheduler: Static[optax.Schedule],
 ):
-    hs, last_obs, last_done, last_action, env_state, rng = carry
+    expl_state, rng = carry
+    hs = expl_state.hs
+    last_obs = expl_state.obs
+    last_done = expl_state.done
+    last_action = expl_state.action
+    env_state = expl_state.env_state
+    # hs, last_obs, last_done, last_action, env_state, rng = carry
     rng, rng_a, rng_s = jax.random.split(rng, 3)
 
     _obs = last_obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
@@ -637,8 +745,8 @@ def _step_env(
     assert isinstance(q_vals, jax.Array)
     q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
 
-    _rngs = jax.random.split(rng_a, config["NUM_ENVS"])
-    eps = jnp.full(config["NUM_ENVS"], eps_scheduler(train_state.n_updates))
+    _rngs = jax.random.split(rng_a, config.NUM_ENVS)
+    eps = jnp.full(config.NUM_ENVS, eps_scheduler(train_state.n_updates))
     new_action = jax.vmap(eps_greedy_exploration)(_rngs, q_vals, eps)
 
     new_obs, new_env_state, reward, new_done, info = env.step(
@@ -649,16 +757,17 @@ def _step_env(
         last_hs=hs,
         obs=last_obs,
         action=new_action,
-        reward=config.get("REW_SCALE", 1) * reward,
+        reward=config.REW_SCALE * reward,
         done=new_done,
         last_done=last_done,
         last_action=last_action,
         q_vals=q_vals,
     )
-    return (new_hs, new_obs, new_done, new_action, new_env_state, rng), (
-        transition,
-        info,
+    expl_state = ExplorationState(
+        hs=new_hs, obs=new_obs, done=new_done, action=new_action, env_state=new_env_state
     )
+    assert isinstance(rng, jax.Array)
+    return (expl_state, rng), (transition, info)
 
 
 def eps_greedy_exploration(rng: jax.Array, q_vals: jax.Array, eps: jax.Array):
@@ -813,8 +922,11 @@ def load_params(filename: str | os.PathLike) -> dict:
 
 @hydra.main(version_base=None, config_path="./configs", config_name="baseline")
 def main(config):
-    config = OmegaConf.to_container(config)
-    print("Config:\n", OmegaConf.to_yaml(config))
+    config = hydra.utils.instantiate(config)
+    assert isinstance(config, Config)
+    # config = OmegaConf.to_container(config)
+    print("Config:")
+    rich.pretty.pprint(config)
     if config["HYP_TUNE"]:
         tune(config)
     else:

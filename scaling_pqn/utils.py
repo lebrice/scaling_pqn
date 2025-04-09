@@ -59,7 +59,7 @@ def register_dataclass[T](dataclass_type: type[T]) -> type[T]:
 
 
 # @jax.custom_batching.custom_vmap
-@jit
+# @jit
 def scan_with_progress[
     Carry,
     In: int | jax.Array | tuple[int | jax.Array, ...],

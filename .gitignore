@@ -177,3 +177,6 @@ outputs
 wandb
 slurm-*.out
 logs
+
+# Ignore tensor regression files.
+*.npz
