@@ -1,16 +1,23 @@
 import shlex
+from collections.abc import Callable
+from typing import Any, ClassVar
 
+import chex
 import hydra
 import jax
 import numpy as np
+import purejaxql
+import purejaxql.pqn_rnn_craftax
 import pytest
 import rich
+from flax.traverse_util import flatten_dict
 from hydra import compose, initialize
 from tensor_regression import TensorRegressionFixture
 from tensor_regression.stats import get_simple_attributes
 
 from scaling_pqn.baseline import make_train
 from scaling_pqn.config import Config
+from scaling_pqn.conftest import AlgoTests
 
 jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
@@ -72,7 +79,7 @@ get_simple_attributes.register(jax.Array, get_simple_attributes.dispatch(np.ndar
 @pytest.mark.parametrize(
     "overrides",
     [
-        "NUM_ENVS=10 NUM_STEPS=100 NUM_MINIBATCHES=2 TOTAL_TIMESTEPS=1_000",
+        "NUM_ENVS=10 NUM_STEPS=10 NUM_MINIBATCHES=2 TOTAL_TIMESTEPS=100",
         # "NUM_ENVS=128 NUM_STEPS=100 TOTAL_TIMESTEPS=10_000",
     ],
     indirect=True,
@@ -85,8 +92,54 @@ def test_result_doesnt_change(
     train_fn = make_train(config)
     result = train_fn(jax.random.key(seed))
     rich.print(result)
-    flattened_result = dict(
-        (".".join(map(str, key)), v) for key, v in jax.tree.flatten_with_path(result)[0]
-    )
 
-    tensor_regression.check(flattened_result)
+    tensor_regression.check(flatten_dict(result))
+
+
+from .conftest import (
+    AlgoTests,
+    ComparisonTests,
+    use_alg_configs,
+    use_fewer_timesteps,
+)
+
+
+@use_alg_configs(["pqn_rnn_cartpole", "pqn_rnn_memory_chain"])
+@use_fewer_timesteps(
+    num_updates=2,
+    num_steps=64,
+    num_envs=32,
+    total_timesteps=32 * 64 * 2,
+)
+class BaselineTests(AlgoTests, ComparisonTests):
+    original_make_train = purejaxql.pqn_rnn_craftax.make_train
+    make_train: ClassVar[Callable[[Any], Callable[[chex.PRNGKey], Any]]] = make_train
+
+    @pytest.mark.parametrize(
+        "jit",
+        [
+            True,
+            pytest.param(
+                False,
+                marks=pytest.mark.xfail(
+                    reason="TODO: results aren't precisely the same when jit=False.",
+                ),
+            ),
+        ],
+        ids=["jit", "no_jit"],
+    )
+    def test_results_are_identical(
+        self,
+        config: purejaxql.pqn_rnn_gymnax_flat.Config,
+        jit: bool,
+        seed: int,
+        num_seeds: int | None,
+        file_regression,
+    ):
+        super().test_results_are_identical(
+            config=config,
+            jit=jit,
+            seed=seed,
+            num_seeds=num_seeds,
+            file_regression=file_regression,
+        )

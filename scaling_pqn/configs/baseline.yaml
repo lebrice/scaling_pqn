@@ -5,8 +5,12 @@ NUM_SEEDS: 1
 SEED: 0
 
 # if  hyperparameters tuning
-# HYP_TUNE: False
+HYP_TUNE: False
 
+# NOTE: In the case of the original script, it fuses the 'alg' config into the top-level config dict.
+# Here we place the same exact entries directly in the top-level config.
+alg:
+  ALG_NAME: "pqn_rnn"
 hydra:
   run:
     dir: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}

@@ -320,13 +320,13 @@ def build_tqdm(
         """Updates tqdm from a JAX scan or loop"""
 
         def _inner_init(_i, _carry):
-            callback(_define_tqdm, bar_id, ordered=False)
+            callback(_define_tqdm, bar_id, ordered=True)
             return _carry
 
         def _inner_update(i, _carry):
             _ = jax.lax.cond(
                 i % print_rate == 0,
-                lambda: callback(_update_tqdm, bar_id, ordered=False),
+                lambda: callback(_update_tqdm, bar_id, ordered=True),
                 lambda: None,
             )
             return _carry
@@ -343,7 +343,7 @@ def build_tqdm(
 
     def close_tqdm(result: typing.Any, iter_num: int, bar_id: int = 0):
         def _inner_close(_result):
-            callback(_close_tqdm, bar_id, ordered=False)
+            callback(_close_tqdm, bar_id, ordered=True)
             return _result
 
         result = jax.lax.cond(iter_num + 1 == n, _inner_close, lambda r: r, result)

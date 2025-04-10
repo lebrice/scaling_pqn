@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from scaling_pqn.networks.layers import BatchRenorm
+from scaling_pqn.utils import register_dataclass
 
 
 class ScannedRNN(nn.Module):
@@ -46,6 +47,7 @@ class ScannedRNN(nn.Module):
         )
 
 
+@register_dataclass
 class RNNQNetwork(nn.Module):
     action_dim: int
     hidden_size: int = 512

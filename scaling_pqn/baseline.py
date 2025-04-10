@@ -215,6 +215,7 @@ def train(
 
     # step randomly to have the initial memory window
     rng, _rng = jax.random.split(rng)
+    env_steps_per_loop_iteration = config["NUM_ENVS"] * config["NUM_STEPS"]
 
     (expl_state, rng), memory_transitions = scan_with_progress(
         lambda expl_state_and_rng, _update_index: _random_step(
@@ -230,6 +231,9 @@ def train(
         xs=jnp.arange(config.MEMORY_WINDOW + config.NUM_STEPS),
         length=config.MEMORY_WINDOW + config.NUM_STEPS,
         desc="Collecting initial random transitions",
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=env_steps_per_loop_iteration,
+        unit="Environment steps",
     )
 
     # train
@@ -269,7 +273,7 @@ def train(
     return {"runner_state": runner_state, "metrics": metrics}
 
 
-# # @jit
+# @jit
 def get_test_metrics(
     train_state: CustomTrainState,
     rng: chex.PRNGKey,

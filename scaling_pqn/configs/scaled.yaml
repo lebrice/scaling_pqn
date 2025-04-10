@@ -2,28 +2,6 @@ defaults:
   - baseline
   - _self_
 
-# experiment params
-NUM_SEEDS: 1
-SEED: 0
-
-# wandb params
-# WANDB_MODE: "offline" # set to online to activate wandb
-ENTITY: ""
 PROJECT: "scaling_pqn"
-WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separately
-
-# where to save the params (if None, will not save)
-# SAVE_PATH: "./models"
-SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${hydra:job.override_dirname}}
-
 ALG_NAME: "pqn_rnn_scaled"
 NUM_ENVS: 1024 # parallel environments
-MEMORY_WINDOW: 0 # steps of previous episode added in the rnn training horizon
-NUM_STEPS: 128 # steps per environment in each update
-NUM_MINIBATCHES: 4 # minibatches per epoch
-NUM_EPOCHS: 4 # updates per epoch
-HIDDEN_SIZE: 512
-NUM_LAYERS: 1
-NUM_RNN_LAYERS: 1
-ADD_LAST_ACTION: True # adds last action to the input of the rnn
-LR: 0.0003
