@@ -707,7 +707,8 @@ class Baseline:
             has_aux=True,
         )(train_state.params)
         batch_stats = updates["batch_stats"]
-        if in_shard_map_context():
+
+        if get_mesh_axis_size("batch"):  # Using data parallelism
             # todo: would be nice to always be able to do this, but unfortunately
             # if we're not in a shard-map context this mean errors out because there is no 'batch' axis.
             grads = jax.lax.pmean(grads, axis_name="batch")
@@ -929,12 +930,17 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
+def get_mesh_axis_size(axis_name: str) -> int | None:
+    mesh = get_abstract_mesh()
+    if axis_name not in mesh.axis_names:
+        return None
+    return mesh.axis_sizes[mesh.axis_names.index(axis_name)]
+
+
 def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_config: HydraConf):
     effective_num_envs = config.NUM_ENVS
-    if in_shard_map_context():
-        mesh = get_abstract_mesh()
-        devices_in_batch_mesh_axis = mesh.axis_sizes[mesh.axis_names.index("batch")]
-        effective_num_envs *= devices_in_batch_mesh_axis
+    if data_parallel_devices := get_mesh_axis_size("batch"):
+        effective_num_envs *= data_parallel_devices
 
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config.NUM_STEPS
@@ -1052,6 +1058,15 @@ def main(dict_config: omegaconf.DictConfig):
     # todo: make this other argument configurable:
     # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
     data_parallel_devices = 1  # if doing data parallelism, controls # of gpus per seed.
+    if config.NUM_SEEDS == 1 and (n_devices := jax.device_count()) > 1:
+        logging.warning(
+            f"NUM_SEEDS is set to 1, and there are {n_devices} devices available. "
+            f"Turning on data parallelism. Consider setting NUM_SEEDS>1 to make the "
+            f"most out of each GPU, or set `data_parallel_devices` to some value to "
+            f"silence this warning."
+        )
+        data_parallel_devices = n_devices
+
     # Could potentially enable doing a 2seeds X 2 gpus per seed (rectangular setup).
     mesh = jax.make_mesh(
         (jax.device_count() // data_parallel_devices, data_parallel_devices), ("seed", "batch")
