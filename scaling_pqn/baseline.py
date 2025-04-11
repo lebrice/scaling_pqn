@@ -1048,8 +1048,14 @@ def main(dict_config: omegaconf.DictConfig):
     from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
     from jax.experimental.shard import reshard, auto_axes  # noqa
 
-    seeds_per_gpu = config.NUM_SEEDS
-    mesh = jax.make_mesh((jax.device_count(), 1), ("seed", "batch"))
+    num_seeds = config.NUM_SEEDS
+    # todo: make this other argument configurable:
+    # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
+    data_parallel_devices = 1  # if doing data parallelism, controls # of gpus per seed.
+    # Could potentially enable doing a 2seeds X 2 gpus per seed (rectangular setup).
+    mesh = jax.make_mesh(
+        (jax.device_count() // data_parallel_devices, data_parallel_devices), ("seed", "batch")
+    )
     train_fn = jax.vmap(train_fn, axis_name="seed")
 
     train_fn = shard_map(
@@ -1061,7 +1067,7 @@ def main(dict_config: omegaconf.DictConfig):
     )
 
     # Create a different RNG for each run
-    rngs = jax.random.split(rng, mesh.size * seeds_per_gpu)
+    rngs = jax.random.split(rng, mesh.size * num_seeds)
     rngs = jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
     jax.debug.visualize_array_sharding(rngs)
 
@@ -1104,53 +1110,6 @@ def main(dict_config: omegaconf.DictConfig):
     # print(jax.tree.map(jnp.shape, mean_metrics))
 
     jax.distributed.shutdown()
-
-
-def single_run(config):
-    config = {**config, **config.pop("alg", {})}
-
-    alg_name = config.get("ALG_NAME", "pqn_rnn")
-    env_name = config["ENV_NAME"]
-
-    wandb.init(
-        entity=config["ENTITY"],
-        project=config["PROJECT"],
-        tags=[
-            alg_name.upper(),
-            env_name.upper(),
-            f"jax_{jax.__version__}",
-        ],
-        name=f"{config['ALG_NAME']}_{config['ENV_NAME']}",
-        config=config,
-        mode=config["WANDB_MODE"],
-    )
-
-    rng = jax.random.PRNGKey(config["SEED"])
-
-    t0 = time.time()
-    rngs = jax.random.split(rng, config["NUM_SEEDS"])
-    train_vjit = jax.jit(jax.vmap(make_train(Config(**config)))).lower(rngs).compile()
-    print(f"Took {time.time() - t0} seconds to JIT.")
-    t0 = time.time()
-    outs = jax.block_until_ready(train_vjit(rngs))
-    print(f"Took {time.time() - t0} seconds to complete.")
-
-    if config.get("SAVE_PATH", None) is not None:
-        model_state = outs["runner_state"][0]
-        save_dir = os.path.join(config["SAVE_PATH"], env_name)
-        os.makedirs(save_dir, exist_ok=True)
-        OmegaConf.save(
-            config,
-            os.path.join(save_dir, f"{alg_name}_{env_name}_seed{config['SEED']}_config.yaml"),
-        )
-
-        for i, rng in enumerate(rngs):
-            params = jax.tree.map(lambda x: x[i], model_state.params)
-            save_path = os.path.join(
-                save_dir,
-                f"{alg_name}_{env_name}_seed{config['SEED']}_vmap{i}.safetensors",
-            )
-            save_params(params, save_path)
 
 
 def save_params(params: dict, filename: str | os.PathLike) -> None:
