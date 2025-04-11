@@ -9,6 +9,7 @@ import tqdm.auto
 import tqdm.notebook
 import tqdm.std
 from jax.debug import callback
+from jax.sharding import AbstractMesh, get_abstract_mesh
 from xtils.jitpp import Static, is_annotated_static
 
 
@@ -59,10 +60,6 @@ def register_dataclass[T](dataclass_type: type[T]) -> type[T]:
     )
 
 
-from jax._src.mesh import AbstractMesh
-from jax.sharding import get_abstract_mesh
-
-
 def in_shard_map_context() -> bool:
     # mesh_lib.thread_resources.env.physical_mesh
     return get_abstract_mesh() != AbstractMesh((), axis_names=(), axis_types=())
@@ -87,24 +84,25 @@ def scan_with_progress[
     **kwargs,
 ) -> tuple[Carry, Out]:
     if in_shard_map_context():  # or in_vmap_context():
-        pbar = tqdm.tqdm(
-            initial=initial,
-            total=total,
-            disable=disable,
-            unit_scale=unit_scale,
-            unit=unit,
-            desc=desc,
-            **kwargs,
-        )
-        original_fn = fn
+        pass
+        # pbar = tqdm.tqdm(
+        #     initial=initial,
+        #     total=total,
+        #     disable=disable,
+        #     unit_scale=unit_scale,
+        #     unit=unit,
+        #     desc=desc,
+        #     **kwargs,
+        # )
+        # original_fn = fn
 
-        def _wrapped(carry, x, *args, **kwargs):
-            # from jax.sharding import SingleDeviceSharding
-            carry, out = original_fn(carry, x, *args, **kwargs)
-            jax.experimental.io_callback(pbar.update, ())
-            return carry, out
+        # def _wrapped(carry, x, *args, **kwargs):
+        #     # from jax.sharding import SingleDeviceSharding
+        #     carry, out = original_fn(carry, x, *args, **kwargs)
+        #     jax.experimental.io_callback(pbar.update, jax.ShapeDtypeStruct((1,), bool))
+        #     return carry, out
 
-        fn = _wrapped
+        # fn = _wrapped
     else:
         fn = scan_tqdm(
             length,
