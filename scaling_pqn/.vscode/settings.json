@@ -1,7 +1,0 @@
-{
-  "redhat.telemetry.enabled": false,
-  "yaml.schemas": {
-    ".schemas/configs_baseline_schema.json": "/home/n/normandf/repos/scaling_pqn/scaling_pqn/configs/baseline.yaml",
-    ".schemas/configs_scaled_schema.json": "/home/n/normandf/repos/scaling_pqn/scaling_pqn/configs/scaled.yaml"
-  }
-}

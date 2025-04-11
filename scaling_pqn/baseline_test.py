@@ -10,14 +10,18 @@ import purejaxql
 import purejaxql.pqn_rnn_craftax
 import pytest
 import rich
-from flax.traverse_util import flatten_dict
 from hydra import compose, initialize
 from tensor_regression import TensorRegressionFixture
 from tensor_regression.stats import get_simple_attributes
 
 from scaling_pqn.baseline import make_train
 from scaling_pqn.config import Config
-from scaling_pqn.conftest import AlgoTests
+from scaling_pqn.conftest import (
+    AlgoTests,
+    ComparisonTests,
+    use_alg_configs,
+    use_fewer_timesteps,
+)
 
 jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
@@ -91,17 +95,13 @@ def test_result_doesnt_change(
     rich.print(config)
     train_fn = make_train(config)
     result = train_fn(jax.random.key(seed))
-    rich.print(result)
+    # rich.print(result)
 
-    tensor_regression.check(flatten_dict(result))
+    tensor_regression.check(flatten_d(result))
 
 
-from .conftest import (
-    AlgoTests,
-    ComparisonTests,
-    use_alg_configs,
-    use_fewer_timesteps,
-)
+def flatten_d(d: dict[str, Any]):
+    return dict((".".join(map(str, key)), v) for key, v in jax.tree.flatten_with_path(d)[0])
 
 
 @use_alg_configs(["pqn_rnn_cartpole", "pqn_rnn_memory_chain"])
@@ -130,7 +130,7 @@ class BaselineTests(AlgoTests, ComparisonTests):
     )
     def test_results_are_identical(
         self,
-        config: purejaxql.pqn_rnn_gymnax_flat.Config,
+        config: Config,
         jit: bool,
         seed: int,
         num_seeds: int | None,

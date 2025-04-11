@@ -17,7 +17,6 @@ TODOS:
 
 from __future__ import annotations
 
-import ast
 import dataclasses
 import functools
 import logging
@@ -72,6 +71,7 @@ from typing_extensions import NotRequired
 from xtils.jitpp import Donate, Static, jit
 
 import wandb
+from scaling_pqn.baseline import setup_logging
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
     OptimisticResetVecEnvWrapper,
@@ -97,25 +97,6 @@ P = ParamSpec("P")
 OutT = TypeVar("OutT")
 
 logger = logging.getLogger(__name__)
-
-SCRATCH = Path(os.environ["SCRATCH"])
-omegaconf.OmegaConf.register_new_resolver("eval", ast.literal_eval)
-omegaconf.OmegaConf.register_new_resolver("min", min)
-omegaconf.OmegaConf.register_new_resolver("max", max)
-
-
-if "SLURM_JOB_ID" in os.environ:
-    SLURM_ENV = SlurmDistributedEnv()
-    omegaconf.OmegaConf.register_new_resolver(
-        "slurm_env", lambda attribute: getattr(SLURM_ENV, attribute)
-    )
-else:
-    SLURM_ENV = None
-
-    def _error(*args):
-        raise RuntimeError("'slurm_env' resolver is only usable when in a SLURM job!")
-
-    omegaconf.OmegaConf.register_new_resolver("slurm_env", _error)
 
 
 # https://docs.jax.dev/en/latest/persistent_compilation_cache.html#quick-start
@@ -1631,31 +1612,6 @@ def save_params(params: dict, filename: str | os.PathLike) -> None:
 def load_params(filename: str | os.PathLike) -> dict:
     flattened_dict = load_file(filename)
     return unflatten_dict(flattened_dict, sep=",")
-
-
-def setup_logging(local_rank: int, num_processes: int, verbose: int):
-    logging.basicConfig(
-        level=logging.WARNING,
-        # Add the [{local_rank}/{num_processes}] prefix to log messages
-        format=(
-            (f"[{local_rank + 1}/{num_processes}] " if num_processes > 1 else "") + "%(message)s"
-        ),
-        handlers=[rich.logging.RichHandler(show_time=False, rich_tracebacks=True, markup=True)],
-        force=True,
-    )
-    if verbose == 0:
-        # logger.setLevel(logging.ERROR)
-        logger.setLevel(logging.WARNING)
-    elif verbose == 1:
-        logger.setLevel(logging.INFO)
-    elif verbose >= 2:
-        logger.setLevel(logging.DEBUG)
-    # else:
-    #     assert verbose >= 3
-
-    logging.getLogger("jax").setLevel(
-        logging.DEBUG if verbose == 3 else logging.INFO if verbose == 2 else logging.WARNING
-    )
 
 
 def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_config: HydraConf):

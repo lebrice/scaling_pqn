@@ -4,11 +4,12 @@ from collections.abc import Callable
 
 import chex
 import jax
+import jax.experimental
 import tqdm.auto
 import tqdm.notebook
 import tqdm.std
 from jax.debug import callback
-from xtils.jitpp import Static, is_annotated_static, jit
+from xtils.jitpp import Static, is_annotated_static
 
 
 @typing.dataclass_transform(frozen_default=True, kw_only_default=True)
@@ -58,7 +59,15 @@ def register_dataclass[T](dataclass_type: type[T]) -> type[T]:
     )
 
 
-# @jax.custom_batching.custom_vmap
+from jax._src.mesh import AbstractMesh
+from jax.sharding import get_abstract_mesh
+
+
+def in_shard_map_context() -> bool:
+    # mesh_lib.thread_resources.env.physical_mesh
+    return get_abstract_mesh() != AbstractMesh((), axis_names=(), axis_types=())
+
+
 # @jit
 def scan_with_progress[
     Carry,
@@ -77,18 +86,39 @@ def scan_with_progress[
     unit: Static[str] = "it",
     **kwargs,
 ) -> tuple[Carry, Out]:
-    if desc:
-        kwargs["desc"] = desc
-    return jax.lax.scan(
-        scan_tqdm(
+    if in_shard_map_context():  # or in_vmap_context():
+        pbar = tqdm.tqdm(
+            initial=initial,
+            total=total,
+            disable=disable,
+            unit_scale=unit_scale,
+            unit=unit,
+            desc=desc,
+            **kwargs,
+        )
+        original_fn = fn
+
+        def _wrapped(carry, x, *args, **kwargs):
+            # from jax.sharding import SingleDeviceSharding
+            carry, out = original_fn(carry, x, *args, **kwargs)
+            jax.experimental.io_callback(pbar.update, ())
+            return carry, out
+
+        fn = _wrapped
+    else:
+        fn = scan_tqdm(
             length,
             initial=initial,
             total=total,
             disable=disable,
             unit_scale=unit_scale,
             unit=unit,
+            desc=desc,
             **kwargs,
-        )(fn),
+        )(fn)
+
+    return jax.lax.scan(
+        fn,
         init=init,
         xs=xs,
         length=length,
@@ -96,35 +126,6 @@ def scan_with_progress[
 
 
 # @scan_with_progress.def_vmap
-@jit
-def scan_vmap_rule[Carry, In: int | jax.Array, Out](
-    axis_size: int,
-    in_batched,
-    fn: Static[Callable[[Carry, In], tuple[Carry, Out]]],
-    init: Carry,
-    xs: In,
-    length: Static[int],
-    desc: Static[str | None] = None,
-    initial: Static[float] = 0,
-    total: Static[float | None] = None,
-    disable: Static[bool] = False,
-    unit_scale: Static[int | float] = False,
-    unit: Static[str] = "it",
-):
-    # do a single progress bar (with a different desc or unit perhaps?)
-    out_batched = True
-    return scan_with_progress(
-        fn,
-        init=init,
-        xs=xs,
-        length=length,
-        desc=(desc or "") + f" with Vmap of size {axis_size}",
-        initial=initial,
-        total=total,
-        disable=disable,
-        unit_scale=unit_scale,
-        unit=unit,
-    ), out_batched
 
 
 @chex.dataclass
@@ -133,10 +134,18 @@ class PBar:
     carry: typing.Any
 
 
+# @jax.custom_batching.custom_vmap
+# @jit
 def scan_tqdm(
-    n: int,
-    print_rate: int | None = None,
-    tqdm_type: str = "auto",
+    n: Static[int],
+    print_rate: Static[int | None] = None,
+    tqdm_type: Static[str] = "auto",
+    desc: Static[str | None] = None,
+    initial: Static[float] = 0,
+    total: Static[float | None] = None,
+    disable: Static[bool] = False,
+    unit_scale: Static[int | float] = False,
+    unit: Static[str] = "it",
     **kwargs,
 ) -> typing.Callable:
     """
@@ -160,7 +169,18 @@ def scan_tqdm(
         Progress bar wrapping function.
     """
 
-    update_progress_bar, close_tqdm = build_tqdm(n, print_rate, tqdm_type, **kwargs)
+    update_progress_bar, close_tqdm = build_tqdm(
+        n,
+        print_rate,
+        tqdm_type,
+        desc=desc,
+        initial=initial,
+        total=total,
+        disable=disable,
+        unit_scale=unit_scale,
+        unit=unit,
+        **kwargs,
+    )
 
     def _scan_tqdm(func):
         """Decorator that adds a tqdm progress bar to `body_fun` used in `jax.lax.scan`.
@@ -190,6 +210,37 @@ def scan_tqdm(
         return wrapper_progress_bar
 
     return _scan_tqdm
+
+
+# idea; Would like to use a single pbar when under the vmap / shard_map context and allow the ordered callbacks.
+# @scan_tqdm.def_vmap
+# def scan_tqdm_vmap_rule(
+#     axis_size: int,
+#     in_batched,
+#     n: int,
+#     print_rate: int | None = None,
+#     tqdm_type: Static[str] = "auto",
+#     # length: Static[int],
+#     desc: Static[str | None] = None,
+#     initial: Static[float] = 0,
+#     total: Static[float | None] = None,
+#     disable: Static[bool] = False,
+#     unit_scale: Static[int | float] = False,
+#     unit: Static[str] = "it",
+# ):
+#     # do a single progress bar (with a different desc or unit perhaps?)
+#     out_batched = True
+#     return scan_tqdm(
+#         n=n,
+#         print_rate=print_rate,
+#         tqdm_type=tqdm_type,
+#         desc=(desc or "") + f" with Vmap of size {axis_size}",
+#         initial=initial,
+#         total=total,
+#         disable=disable,
+#         unit_scale=unit_scale,
+#         unit=unit,
+#     ), out_batched
 
 
 def loop_tqdm(

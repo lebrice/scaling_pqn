@@ -1789,6 +1789,29 @@ wheels = [
 ]
 
 [[package]]
+name = "purejaxql"
+version = "0.0.1"
+source = { git = "https://www.github.com/mttga/purejaxql#1b12ea3ef9e14f494ef4c754a13bc7bb4f99a453" }
+dependencies = [
+    { name = "chex" },
+    { name = "flax" },
+    { name = "hydra-core" },
+    { name = "jax" },
+    { name = "jaxlib" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "omegaconf" },
+    { name = "optax" },
+    { name = "pillow" },
+    { name = "pygame" },
+    { name = "pytest" },
+    { name = "safetensors" },
+    { name = "seaborn" },
+    { name = "tqdm" },
+    { name = "wandb" },
+]
+
+[[package]]
 name = "pydantic"
 version = "2.10.6"
 source = { registry = "https://pypi.org/simple" }
@@ -2108,6 +2131,7 @@ dependencies = [
     { name = "jax", extra = ["cuda12"] },
     { name = "jax-tqdm" },
     { name = "jaxtyping" },
+    { name = "purejaxql" },
     { name = "rich" },
     { name = "safetensors" },
     { name = "typeguard" },
@@ -2137,6 +2161,7 @@ requires-dist = [
     { name = "jax", extras = ["cuda12"], specifier = ">=0.5.3" },
     { name = "jax-tqdm", specifier = ">=0.2.2" },
     { name = "jaxtyping", specifier = ">=0.2.38" },
+    { name = "purejaxql", git = "https://www.github.com/mttga/purejaxql" },
     { name = "rich", specifier = ">=13.9.4" },
     { name = "safetensors", specifier = ">=0.5.3" },
     { name = "typeguard", specifier = "==4.1.5" },

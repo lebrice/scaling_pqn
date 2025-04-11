@@ -180,3 +180,6 @@ logs
 
 # Ignore tensor regression files.
 *.npz
+
+.vscode
+.schemas

@@ -6,26 +6,16 @@ from pathlib import Path
 from typing import Any
 
 import chex
+import hydra_zen
 import jax
 import numpy as np
 import pytest
 from flax.traverse_util import flatten_dict
 from hydra import compose, initialize
-from purejaxql.pqn_gymnax_flat import Config
 from pytest_regressions.file_regression import FileRegressionFixture
 from pytest_regressions.ndarrays_regression import NDArraysRegressionFixture
 
-
-@pytest.fixture(autouse=True)
-def use_harsher_jax_jit_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Temporarily make this particular warning into an error to help future-proof our jax code.
-    import jax._src.deprecations
-
-    monkeypatch.setattr(
-        jax._src.deprecations._registered_deprecations["tracer-hash"],
-        "accelerated",
-        True,
-    )
+from scaling_pqn.config import Config
 
 
 @pytest.fixture
@@ -96,16 +86,12 @@ def config(config_name: str, command_line_overrides: list[str], request: pytest.
             config_name="config",
             overrides=overrides,
         )
-        config: Config = {**_config, **_config["alg"]}  # type: ignore
-
-        from purejaxql.pqn_gymnax_flat import (
-            _get_num_updates,
-            _get_num_updates_decay,
-        )
+        config = hydra_zen.instantiate(_config)
+        assert isinstance(config, Config)
 
         # Make sure that we'll be able to do at least one update with this config.
-        assert _get_num_updates(config) >= 1
-        assert _get_num_updates_decay(config) >= 1
+        assert config.NUM_UPDATES >= 1
+        assert config.NUM_UPDATES_DECAY >= 1
 
         yield config
 

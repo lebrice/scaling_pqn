@@ -2,28 +2,37 @@
 This script uses BatchRenorm for more effective batch normalization in long training runs.
 """
 
-import copy
+import ast
 import dataclasses
+import logging
 import os
 import sys
 import time
 from functools import partial
+from pathlib import Path
 from typing import Any, NamedTuple, TypedDict
 
 import chex
 import hydra
+import hydra_zen
 import jax
 import jax.numpy as jnp
 import numpy as np
+import omegaconf
 import optax
 import rich
-import rich.pretty
+import rich.logging
+import rich.syntax
+import yaml
 from craftax.craftax_env import make_craftax_env_from_name
 from craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
 from gymnax import EnvParams, EnvState
-from hydra.core.config_store import ConfigStore
+from hydra.conf import HydraConf
+from hydra.core.hydra_config import HydraConfig
+from jax.experimental.shard_map import shard_map
+from jax.sharding import PartitionSpec, get_abstract_mesh
 from omegaconf import OmegaConf
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static
@@ -31,15 +40,50 @@ from xtils.jitpp import Static
 import wandb
 from scaling_pqn.config import Config
 from scaling_pqn.networks.rnn import RNNQNetwork
-from scaling_pqn.utils import register_dataclass, scan_with_progress
+from scaling_pqn.slurm_env import SlurmDistributedEnv
+from scaling_pqn.utils import in_shard_map_context, register_dataclass, scan_with_progress
 
-cs = ConfigStore.instance()
+logger = logging.getLogger(__name__)
+
+SCRATCH = Path(os.environ["SCRATCH"])
+omegaconf.OmegaConf.register_new_resolver("eval", ast.literal_eval)
+omegaconf.OmegaConf.register_new_resolver("min", min)
+omegaconf.OmegaConf.register_new_resolver("max", max)
+
+# Trying to use this to cut down the time to jit the training function (current ~5 minutes)
+jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+jax.config.update(
+    "jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir"
+)
+
+
+if "SLURM_JOB_ID" in os.environ:
+    SLURM_ENV = SlurmDistributedEnv()
+    omegaconf.OmegaConf.register_new_resolver(
+        "slurm_env", lambda attribute: getattr(SLURM_ENV, attribute)
+    )
+else:
+    SLURM_ENV = None
+
+    def _error(*args):
+        raise RuntimeError("'slurm_env' resolver is only usable when in a SLURM job!")
+
+    omegaconf.OmegaConf.register_new_resolver("slurm_env", _error)
+
+# cs = ConfigStore.instance()
 # cs.store("base_config", Config)
 
 
+type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
+type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
+
+
 @register_dataclass
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class Transition:
+    # todo: could be put into a sub-dataclass for the network outputs or similar.
     last_hs: list[tuple[jax.Array, jax.Array]]
     obs: jax.Array
     action: jax.Array
@@ -104,6 +148,12 @@ class RunnerState(NamedTuple):
     rng: chex.PRNGKey
 
 
+class Results(TypedDict):
+    runner_state: RunnerState
+    train_metrics: dict[str, jax.Array]
+    test_metrics: dict[str, jax.Array]
+
+
 def make_train(config: Config):
     # config["NUM_UPDATES"] = config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
     # config["NUM_UPDATES_DECAY"] = (
@@ -131,6 +181,16 @@ def make_train(config: Config):
         env = BatchEnvWrapper(log_env, num_envs=config.NUM_ENVS)
         test_env = BatchEnvWrapper(log_env, num_envs=config.TEST_NUM_ENVS)
 
+    network = RNNQNetwork(
+        action_dim=env.action_space(env_params).n,
+        hidden_size=config.HIDDEN_SIZE,
+        num_layers=config.NUM_LAYERS,
+        num_rnn_layers=config.NUM_RNN_LAYERS,
+        norm_type=config.NORM_TYPE,
+        norm_input=config.NORM_INPUT,
+        add_last_action=config.ADD_LAST_ACTION,
+    )
+
     # epsilon-greedy exploration
     return lambda rng: train(
         rng,
@@ -138,7 +198,13 @@ def make_train(config: Config):
         env_params=env_params,
         test_env=test_env,
         config=config,
+        network=network,
     )
+
+
+# @register_dataclass
+# @dataclass(frozen=True, kw_only=True)
+# class Baseline:
 
 
 # @jit
@@ -147,39 +213,31 @@ def train(
     env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
     env_params: Static[EnvParams],
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper],
+    network: Static[RNNQNetwork],
     config: Config,
 ):
-    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config["NUM_MINIBATCHES"] == 0, (
-        "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
-    )
-
-    original_rng = rng[0] if rng.shape != () else rng
     eps_scheduler = optax.linear_schedule(
         config.EPS_START,
         config.EPS_FINISH,
-        # (config["EPS_DECAY"]) * config["NUM_UPDATES_DECAY"],
         int(config.EPS_DECAY * config.NUM_UPDATES_DECAY),
     )
 
-    lr_scheduler = optax.linear_schedule(
-        init_value=config["LR"],
-        end_value=1e-20,
-        transition_steps=(
-            config.NUM_UPDATES_DECAY * config["NUM_MINIBATCHES"] * config["NUM_EPOCHS"]
-        ),
+    original_rng = rng[0] if rng.shape != () else rng
+
+    lr = (
+        optax.linear_schedule(
+            init_value=config.LR,
+            end_value=1e-20,
+            transition_steps=(
+                config.NUM_UPDATES_DECAY * config.NUM_MINIBATCHES * config.NUM_EPOCHS
+            ),
+        )
+        if config.LR_LINEAR_DECAY
+        else config.LR
     )
-    lr = lr_scheduler if config.get("LR_LINEAR_DECAY", False) else config["LR"]
 
     # INIT NETWORK AND OPTIMIZER
-    network = RNNQNetwork(
-        action_dim=env.action_space(env_params).n,
-        hidden_size=config.get("HIDDEN_SIZE", 128),
-        num_layers=config.get("NUM_LAYERS", 2),
-        num_rnn_layers=config.get("NUM_RNN_LAYERS", 1),
-        norm_type=config["NORM_TYPE"],
-        norm_input=config.get("NORM_INPUT", False),
-        add_last_action=config.get("ADD_LAST_ACTION", False),
-    )
+
     # create_agent_fn = lambda rng: create_agent(
     rng, _rng = jax.random.split(rng)
     train_state = create_agent(
@@ -820,6 +878,208 @@ def create_agent(
     return train_state
 
 
+def setup_logging(local_rank: int, num_processes: int, verbose: int):
+    logging.basicConfig(
+        level=logging.WARNING,
+        # Add the [{local_rank}/{num_processes}] prefix to log messages
+        format=(
+            (f"[{local_rank + 1}/{num_processes}] " if num_processes > 1 else "") + "%(message)s"
+        ),
+        handlers=[rich.logging.RichHandler(show_time=False, rich_tracebacks=True, markup=True)],
+        force=True,
+    )
+    if verbose == 0:
+        # logger.setLevel(logging.ERROR)
+        logger.setLevel(logging.WARNING)
+    elif verbose == 1:
+        logger.setLevel(logging.INFO)
+    elif verbose >= 2:
+        logger.setLevel(logging.DEBUG)
+    # else:
+    #     assert verbose >= 3
+
+    logging.getLogger("jax").setLevel(
+        logging.DEBUG if verbose == 3 else logging.INFO if verbose == 2 else logging.WARNING
+    )
+
+
+def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_config: HydraConf):
+    effective_num_envs = config.NUM_ENVS
+    if in_shard_map_context():
+        mesh = get_abstract_mesh()
+        devices_in_batch_mesh_axis = mesh.axis_sizes[mesh.axis_names.index("batch")]
+        effective_num_envs *= devices_in_batch_mesh_axis
+
+    # steps per environment in each update
+    effective_batch_size = effective_num_envs * config.NUM_STEPS
+
+    print(f"Effective number of environments: {effective_num_envs}")
+    print(f"Environment steps per 'epoch': {effective_batch_size}")
+    save_dir = Path(config.SAVE_PATH or "logs/default")
+
+    if save_dir.exists():
+        # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
+        name = save_dir.stem
+        id = save_dir.stem
+        group = save_dir.stem
+    elif dist_env:
+        name = f"{dist_env.job_id}_{dist_env.global_rank}"
+        if hydra_config.job.config_name:
+            name = f"{hydra_config.job.config_name}_{name}"
+        id = f"{dist_env.job_id}_{dist_env.global_rank}"
+        group = str(dist_env.job_id)
+    else:
+        name = hydra_config.job.override_dirname
+        id = None  # let wandb figure out the ID to use.
+        group = None
+
+    tags = [
+        config["ENV_NAME"].upper(),
+        f"jax_{jax.__version__}",
+    ]
+    if hydra_config.job.config_name:
+        tags.append(hydra_config.job.config_name)
+    # jax.experimental.io_callback(wandb.log, )
+    # todo: return a list of wandb.Run objects? is that possible?
+    # wandb_runs = []
+    # for seed in range(config["NUM_SEEDS"]):
+    #     wandb_runs.append(wandb.init(...))
+    # return wandb_runs
+
+    return wandb.init(
+        entity=config["ENTITY"],
+        project=config["PROJECT"],
+        # dir=save_dir,  # todo: not sure this is actually good to use.
+        mode=config.get("WANDB_MODE", "online" if "http_proxy" in os.environ else "offline"),
+        resume="allow",
+        tags=tags,
+        name=name,
+        id=id,
+        group=group,
+        # mode=config["WANDB_MODE"],
+        # todo: use a flattened config with '.' as separator.
+        config=dict(
+            **{k: v for k, v in config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
+            dist_env=dataclasses.asdict(dist_env) if dist_env else None,
+            effective_num_envs=effective_num_envs,
+            effective_batch_size=effective_batch_size,
+        ),
+        settings=wandb.Settings(code_dir="."),
+        save_code=True,
+    )
+
+
+@hydra.main(version_base=None, config_path="./configs", config_name="baseline")
+def main(dict_config: omegaconf.DictConfig):
+    _config_dict = OmegaConf.to_container(dict_config, resolve=True)
+    assert isinstance(_config_dict, dict)
+
+    config = hydra.utils.instantiate(_config_dict)
+    assert isinstance(config, Config)
+
+    # save_path = Path(config["SAVE_PATH"])
+    log_level = config.get("LOG_LEVEL", 1)
+    if SLURM_ENV:
+        setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
+        task_gpus = list(range(SLURM_ENV.gpus_per_task))
+        jax.distributed.initialize(local_device_ids=task_gpus)
+    else:
+        setup_logging(0, 1, log_level)
+        task_gpus = None
+
+    # If we didn't use srun and used more than one task per node
+    # (e.g. one task per GPU, we would use this):
+    # task_gpus = list(
+    #     range(
+    #         dist_env.local_rank * dist_env.gpus_per_task,
+    #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
+    #     )
+    # )
+    # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
+    # doesn't quite work in Jax.
+
+    print("Starting.")
+
+    if jax.process_index() == 0:
+        if SLURM_ENV:
+            print("Distributed env:")
+            rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(SLURM_ENV)), lexer="yaml"))
+        print("Config:")
+        rich.print(rich.syntax.Syntax(yaml.dump(_config_dict), lexer="yaml"))
+
+    logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
+
+    rng = jax.random.key(config["SEED"])
+
+    wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get())
+
+    # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
+    # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
+
+    # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
+    train_fn = make_train(config)
+
+    from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
+    from jax.experimental.shard import reshard, auto_axes  # noqa
+
+    seeds_per_gpu = config.NUM_SEEDS
+    mesh = jax.make_mesh((jax.device_count(), 1), ("seed", "batch"))
+    train_fn = jax.vmap(train_fn, axis_name="seed")
+
+    train_fn = shard_map(
+        train_fn,
+        mesh=mesh,
+        in_specs=PartitionSpec("seed"),
+        out_specs=PartitionSpec("seed"),
+        check_rep=False,
+    )
+
+    # Create a different RNG for each run
+    rngs = jax.random.split(rng, mesh.size * seeds_per_gpu)
+    rngs = jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
+    jax.debug.visualize_array_sharding(rngs)
+
+    # if num_seeds := config["NUM_SEEDS"] > 1:
+    #     rngs = jax.random.split(rng, num_seeds)
+    #     train_fn = jax.vmap(train_fn, axis_name="seeds")
+    # else:
+    #     rngs = rng
+
+    logger.info("starting to JIT the train_fn.")
+    t0 = time.time()
+    train_fn = jax.jit(train_fn).lower(rngs).compile()
+    logger.info(f"Took {time.time() - t0} to JIT the train_fn.")
+
+    _start = time.time()
+
+    outs: Results = train_fn(rngs)
+    outs = jax.block_until_ready(outs)
+
+    time_taken = time.time() - _start
+    logger.info(f"Took {time_taken} seconds to complete.")
+    n_steps_done = outs["runner_state"].train_state.timesteps
+    logger.info(
+        f"{n_steps_done} env steps were done ({n_steps_done / time_taken:.3f} steps/s overall, including time to JIT.)"
+    )
+
+    # logger.info(jax.tree.map(jnp.shape, outs["metrics"]))
+    # logger.info(outs["metrics"])
+
+    print(
+        *[
+            f"{k}: {v}"
+            for k, v in outs["train_metrics"].items()
+            if not k.startswith("Achievements")
+        ],
+        sep="\n",
+    )
+
+    # mean_metrics = jax.lax.pmean(outs["metrics"], ("x", "y"))
+    # print(jax.tree.map(jnp.shape, mean_metrics))
+
+    jax.distributed.shutdown()
+
+
 def single_run(config):
     config = {**config, **config.pop("alg", {})}
 
@@ -867,53 +1127,6 @@ def single_run(config):
             save_params(params, save_path)
 
 
-def tune(default_config):
-    """Hyperparameter sweep with wandb."""
-
-    default_config = {**default_config, **default_config["alg"]}
-    alg_name = default_config.get("ALG_NAME", "pqn")
-    env_name = default_config["ENV_NAME"]
-
-    def wrapped_make_train():
-        wandb.init(project=default_config["PROJECT"])
-
-        config = copy.deepcopy(default_config)
-        for k, v in dict(wandb.config).items():
-            config[k] = v
-
-        print("running experiment with params:", config)
-
-        rng = jax.random.PRNGKey(config["SEED"])
-        rngs = jax.random.split(rng, config["NUM_SEEDS"])
-        train_vjit = jax.jit(jax.vmap(make_train(config)))
-        outs = jax.block_until_ready(train_vjit(rngs))
-
-    sweep_config = {
-        "name": f"{alg_name}_{env_name}",
-        "method": "bayes",
-        "metric": {
-            "name": "test_returned_episode_returns",
-            "goal": "maximize",
-        },
-        "parameters": {
-            "LR": {
-                "values": [
-                    0.001,
-                    0.0005,
-                    0.0001,
-                    0.00005,
-                ]
-            },
-        },
-    }
-
-    wandb.login()
-    sweep_id = wandb.sweep(
-        sweep_config, entity=default_config["ENTITY"], project=default_config["PROJECT"]
-    )
-    wandb.agent(sweep_id, wrapped_make_train, count=1000)
-
-
 def save_params(params: dict, filename: str | os.PathLike) -> None:
     flattened_dict = flatten_dict(params, sep=",")
     save_file(flattened_dict, filename)  # type: ignore
@@ -924,17 +1137,17 @@ def load_params(filename: str | os.PathLike) -> dict:
     return unflatten_dict(flattened_dict, sep=",")
 
 
-@hydra.main(version_base=None, config_path="./configs", config_name="baseline")
-def main(config):
-    config = hydra.utils.instantiate(config)
-    assert isinstance(config, Config)
-    # config = OmegaConf.to_container(config)
-    print("Config:")
-    rich.pretty.pprint(config)
-    if config["HYP_TUNE"]:
-        tune(config)
-    else:
-        single_run(config)
+# @hydra.main(version_base=None, config_path="./configs", config_name="baseline")
+# def main(config):
+#     config = hydra.utils.instantiate(config)
+#     assert isinstance(config, Config)
+#     # config = OmegaConf.to_container(config)
+#     print("Config:")
+#     rich.pretty.pprint(config)
+#     if config["HYP_TUNE"]:
+#         tune(config)
+#     else:
+#         single_run(config)
 
 
 if __name__ == "__main__":
