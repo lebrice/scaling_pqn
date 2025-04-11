@@ -944,9 +944,12 @@ def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_confi
 
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config.NUM_STEPS
+    num_seeds = get_mesh_axis_size("seed") or 1
 
     print(f"Effective number of environments: {effective_num_envs}")
     print(f"Environment steps per 'epoch': {effective_batch_size}")
+    print(f"Number of seeds being used in parallel: {num_seeds}")
+
     save_dir = Path(config.SAVE_PATH or "logs/default")
 
     if save_dir.exists():
