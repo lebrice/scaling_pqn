@@ -979,8 +979,8 @@ def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_confi
     # return wandb_runs
 
     return wandb.init(
-        entity=config["ENTITY"],
-        project=config["PROJECT"],
+        entity=config.ENTITY if config.ENTITY else None,
+        project=config.PROJECT if config.PROJECT else None,
         # dir=save_dir,  # todo: not sure this is actually good to use.
         mode=config.get("WANDB_MODE", "online" if "http_proxy" in os.environ else "offline"),
         resume="allow",
