@@ -1,5 +1,4 @@
 import dataclasses
-import time
 import typing
 from collections.abc import Callable
 
@@ -98,10 +97,14 @@ def scan_with_progress[
 
         def _wrapped(carry, x, *args, **kwargs):
             # from jax.sharding import SingleDeviceSharding
-            before = jax.experimental.io_callback(time.time, (1,))
+            # before = jax.experimental.io_callback(
+            #     time.time, jax.ShapeDtypeStruct(shape=(1,), dtype=float)
+            # )
             carry, out = original_fn(carry, x, *args, **kwargs)
-            after = jax.experimental.io_callback(time.time, (1,))
-            jax.debug.print("Step {}: {} steps per second", x, unit_scale / (after - before))
+            # after = jax.experimental.io_callback(
+            #     time.time, jax.ShapeDtypeStruct(shape=(1,), dtype=float)
+            # )
+            # jax.debug.print("Step {}: {} steps per second", x, unit_scale / (after - before))
             # jax.debug.print()
             # jax.experimental.io_callback(pbar.update, jax.ShapeDtypeStruct((1,), bool))
             return carry, out

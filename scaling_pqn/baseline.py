@@ -15,6 +15,7 @@ import hydra
 import hydra_zen
 import hydra_zen.typing
 import jax
+import jax.experimental
 import jax.numpy as jnp
 import numpy as np
 import omegaconf
@@ -61,12 +62,12 @@ omegaconf.OmegaConf.register_new_resolver("min", min)
 omegaconf.OmegaConf.register_new_resolver("max", max)
 
 # Trying to use this to cut down the time to jit the training function (current ~5 minutes)
-jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
-jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-jax.config.update(
-    "jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir"
-)
+# jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
+# jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+# jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+# jax.config.update(
+#     "jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir"
+# )
 
 
 if "SLURM_JOB_ID" in os.environ:
@@ -272,6 +273,10 @@ class Baseline:
         rng: chex.PRNGKey,
         runner_state: RunnerState | None = None,
     ):
+        if rng.shape == (1,):
+            # shard-map does this, prevents us from doing jax.random.split with the value.
+            rng = rng[0]
+
         runner_state = self.initial_state(rng) if runner_state is None else runner_state
 
         env_steps_per_update_step = self.config.NUM_ENVS * self.config.NUM_STEPS
@@ -633,18 +638,47 @@ class Baseline:
 
         # report on wandb if required
         if config.WANDB_MODE != "disabled":
+            from jax.sharding import SingleDeviceSharding
 
-            def callback(metrics: dict[str, Any]):
-                if not config.LOG_ACHIEVEMENTS:
-                    # remove achievement metrics if not logging them
-                    metrics = {k: v for k, v in metrics.items() if "achievement" not in k.lower()}
-                # if config.WANDB_LOG_ALL_SEEDS:
-                #     metrics.update({f"rng{int(original_rng)}/{k}": v for k, v in metrics.items()})
-                wandb.log(dict(metrics), step=metrics["update_steps"])
-
-            jax.debug.callback(callback, train_metrics)
+            jax.experimental.io_callback(
+                wandb.log,
+                (),
+                train_metrics,
+                step=runner_state.train_state.timesteps,
+                sharding=SingleDeviceSharding(jax.devices()[0]),
+            )
             if test_metrics is not None:
-                jax.debug.callback(callback, {f"test/{k}": v for k, v in test_metrics.items()})
+                jax.experimental.io_callback(
+                    wandb.log,
+                    (),
+                    {f"test/{k}": v for k, v in test_metrics.items()},
+                    step=runner_state.train_state.timesteps,
+                    sharding=SingleDeviceSharding(jax.devices()[0]),
+                )
+
+            # jax.experimental.io_callback(
+            #     wandb.log, (), train_metrics, step=runner_state.train_state.timesteps
+            # )
+
+            # jax.experimental.io_callback(
+            #     wandb.log,
+            #     (),
+            #     {"env_steps_per_second": env_steps_per_second},
+            #     step=runner_state.train_state.timesteps,
+            #     # todo: use the sharding argument to only run this callback on the first task somehow?
+            #     # sharding=...,
+            # )
+            # def callback(metrics: dict[str, Any]):
+            #     if not config.LOG_ACHIEVEMENTS:
+            #         # remove achievement metrics if not logging them
+            #         metrics = {k: v for k, v in metrics.items() if "achievement" not in k.lower()}
+            #     # if config.WANDB_LOG_ALL_SEEDS:
+            #     #     metrics.update({f"rng{int(original_rng)}/{k}": v for k, v in metrics.items()})
+            #     wandb.log(dict(metrics), step=runner_state.train_state.timesteps)
+
+            # jax.debug.callback(callback, train_metrics)
+            # if test_metrics is not None:
+            #     jax.debug.callback(callback, {f"test/{k}": v for k, v in test_metrics.items()})
 
         runner_state = RunnerState(
             train_state=train_state,
@@ -1103,7 +1137,10 @@ def main(dict_config: omegaconf.DictConfig):
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
     train_fn = make_train(config)
 
-    train_fn = jax.vmap(train_fn, axis_name="seed")
+    if config.NUM_SEEDS > 1:
+        # todo: only vmap the train function if we're running multiple seeds to make it
+        # possible to use a progress bar.
+        train_fn = jax.vmap(train_fn, axis_name="seed")
 
     train_fn = shard_map(
         train_fn,
@@ -1114,15 +1151,10 @@ def main(dict_config: omegaconf.DictConfig):
     )
 
     # Create a different RNG for each run
-    rngs = jax.random.split(rng, mesh.size * num_seeds)
-    rngs = jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
-    jax.debug.visualize_array_sharding(rngs)
-
-    # if num_seeds := config["NUM_SEEDS"] > 1:
-    #     rngs = jax.random.split(rng, num_seeds)
-    #     train_fn = jax.vmap(train_fn, axis_name="seeds")
-    # else:
-    #     rngs = rng
+    rngs = jax.random.split(rng, num_seeds)
+    jax.debug.visualize_array_sharding(
+        jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
+    )
 
     logger.info("starting to JIT the train_fn.")
     t0 = time.time()
@@ -1167,6 +1199,10 @@ def save_params(params: dict, filename: str | os.PathLike) -> None:
 def load_params(filename: str | os.PathLike) -> dict:
     flattened_dict = load_file(filename)
     return unflatten_dict(flattened_dict, sep=",")
+
+
+def log_wandb(thing: Any, *, step: int | jax.Array):
+    jax.experimental.io_callback(wandb.log, (), thing, step=step)
 
 
 # @hydra.main(version_base=None, config_path="./configs", config_name="baseline")
