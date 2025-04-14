@@ -2173,7 +2173,7 @@ requires-dist = [
 dev = [
     { name = "pytest", specifier = ">=8.3.3" },
     { name = "pytest-regressions", specifier = ">=2.5.0" },
-    { name = "tensor-regression", specifier = ">=0.0.8" },
+    { name = "tensor-regression", git = "https://www.github.com/lebrice/tensor_regression?rev=switch-to-uv" },
 ]
 
 [[package]]
@@ -2421,16 +2421,12 @@ wheels = [
 
 [[package]]
 name = "tensor-regression"
-version = "0.0.8"
-source = { registry = "https://pypi.org/simple" }
+version = "0.0.8.post8+83ae440"
+source = { git = "https://www.github.com/lebrice/tensor_regression?rev=switch-to-uv#83ae440c0e8c314b65d4df0b12c0fa05fc375790" }
 dependencies = [
     { name = "numpy" },
     { name = "pytest-regressions" },
     { name = "torch" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/ed/c0/3441f07645d8c56b4297ad16de644141bd8f232ea6e9c37232688c519e0d/tensor_regression-0.0.8.tar.gz", hash = "sha256:6c8eb6118d812994139925655e1c13022c953eed0345c0775ab073c94fe46e0a", size = 9528 }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/6a/76/b6b2e2f395cb031941f2c876530a2e533a1d146aefe83584377d8073274f/tensor_regression-0.0.8-py3-none-any.whl", hash = "sha256:cc79a2fd0e67c6e9bd5565513fe8366916c331885c10393e2172123e9b097c94", size = 11548 },
 ]
 
 [[package]]

@@ -46,4 +46,9 @@ class TestBaseline:
             print(f"Took {time_to_jit} seconds to Jit the training fn.")
 
         result = train_fn(rng)
-        tensor_regression.check(flatten_dict(result))
+        flat_results = flatten_dict(result)
+        # note: The `get_simple_attributes` function tries to call `min` on the rngkey arrays which raises an error,
+        # so we remove them here before running the regression test.
+        _flat_results_rngkeys = {k: v for k, v in flat_results.items() if k.endswith("rng")}
+        flat_results_no_rngkeys = {k: v for k, v in flat_results.items() if not k.endswith("rng")}
+        tensor_regression.check(flat_results_no_rngkeys)

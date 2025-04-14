@@ -1,4 +1,5 @@
 import shlex
+from pathlib import Path
 from typing import Any
 
 import hydra
@@ -9,6 +10,13 @@ from hydra import compose, initialize
 from tensor_regression.stats import get_simple_attributes
 
 from scaling_pqn.config import Config
+
+
+@pytest.fixture
+def original_datadir(original_datadir: Path):
+    repo_package_dir = Path(__file__).parent
+    rel_path = original_datadir.relative_to(repo_package_dir)
+    return repo_package_dir.parent / ".regression_files" / rel_path
 
 
 # todo: unsure if we should use this or not.
