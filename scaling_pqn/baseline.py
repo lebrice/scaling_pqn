@@ -1,6 +1,4 @@
-"""
-This script uses BatchRenorm for more effective batch normalization in long training runs.
-"""
+"""This script uses BatchRenorm for more effective batch normalization in long training runs."""
 
 import ast
 import dataclasses
@@ -38,7 +36,7 @@ from gymnax.environments.environment import (  # noqa
 from hydra.conf import HydraConf
 from hydra.core.hydra_config import HydraConfig
 from jax.experimental.shard_map import shard_map
-from jax.sharding import PartitionSpec, get_abstract_mesh
+from jax.sharding import AbstractMesh, Mesh, PartitionSpec, get_abstract_mesh
 from omegaconf import OmegaConf
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static
@@ -658,7 +656,6 @@ class Baseline:
         *,
         memory_transitions: Transition,
     ):
-        network = self.network
         config = self.config
         train_state, rng = carry
 
@@ -945,21 +942,26 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
-def get_mesh_axis_size(axis_name: str) -> int | None:
-    mesh = get_abstract_mesh()
+def get_mesh_axis_size(axis_name: str, mesh: Mesh | AbstractMesh | None = None) -> int | None:
+    mesh = mesh if mesh is not None else get_abstract_mesh()
     if axis_name not in mesh.axis_names:
         return None
     return mesh.axis_sizes[mesh.axis_names.index(axis_name)]
 
 
-def wandb_init(dist_env: SlurmDistributedEnv | None, config: Config, hydra_config: HydraConf):
+def wandb_init(
+    dist_env: SlurmDistributedEnv | None,
+    config: Config,
+    hydra_config: HydraConf,
+    mesh: Mesh | AbstractMesh | None = None,
+):
     effective_num_envs = config.NUM_ENVS
-    if data_parallel_devices := get_mesh_axis_size("batch"):
+    if data_parallel_devices := get_mesh_axis_size("batch", mesh=mesh):
         effective_num_envs *= data_parallel_devices
 
     # steps per environment in each update
     effective_batch_size = effective_num_envs * config.NUM_STEPS
-    num_seeds = get_mesh_axis_size("seed") or 1
+    num_seeds = get_mesh_axis_size("seed", mesh=mesh) or 1
 
     print(f"Effective number of environments: {effective_num_envs}")
     print(f"Environment steps per 'epoch': {effective_batch_size}")
@@ -1061,14 +1063,6 @@ def main(dict_config: omegaconf.DictConfig):
 
     rng = jax.random.key(config["SEED"])
 
-    wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get())
-
-    # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
-    # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
-
-    # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
-    train_fn = make_train(config)
-
     from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
     from jax.experimental.shard import reshard, auto_axes  # noqa
 
@@ -1089,6 +1083,17 @@ def main(dict_config: omegaconf.DictConfig):
     mesh = jax.make_mesh(
         (jax.device_count() // data_parallel_devices, data_parallel_devices), ("seed", "batch")
     )
+    # set it globally,
+    set_mesh(mesh)
+
+    wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
+
+    # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
+    # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
+
+    # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
+    train_fn = make_train(config)
+
     train_fn = jax.vmap(train_fn, axis_name="seed")
 
     train_fn = shard_map(

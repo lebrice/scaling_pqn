@@ -19,14 +19,14 @@ hydra:
 
 # where to save the params (if None, will not save)
 # todo: The save path changing cause re-complication of the train fn at each run which is not great.
-SAVE_PATH: null
-# SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
+# SAVE_PATH: null
+SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
 
 # wandb params
 WANDB_MODE: "disabled" # set to online to activate wandb
 ENTITY: ""
 PROJECT: ""
-WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
+WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separately
 
 ALG_NAME: "pqn_rnn"
 TOTAL_TIMESTEPS: 1e9
