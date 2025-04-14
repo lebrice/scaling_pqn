@@ -285,7 +285,8 @@ class Baseline:
             env_steps_per_update_step = jax.lax.psum(env_steps_per_update_step, axis_name="batch")
         # todo: Is this right? Should we add one if we're resuming?
         current_update = runner_state.train_state.timesteps // env_steps_per_update_step
-
+        # todo: should we shard_map here instead of around `train`?
+        # Perhaps we'd get the progress bar and wandb logging to work then, no?
         runner_state, metrics = scan_with_progress(
             self.update_step,
             init=runner_state,
@@ -301,6 +302,46 @@ class Baseline:
         )
 
         return {"runner_state": runner_state, "metrics": metrics}
+
+    def iteration(self, runner_state: RunnerState, update_index: jax.Array):
+        distributed_update_step = shard_map(
+            self.update_step,
+            mesh=get_abstract_mesh(),
+            in_specs=(PartitionSpec("seed"), PartitionSpec("seed")),
+            out_specs=(PartitionSpec("seed"), PartitionSpec("seed")),
+            check_rep=False,
+        )
+        runner_state, train_metrics = distributed_update_step(runner_state, update_index)
+        config = self.config
+
+        if config.TEST_DURING_TRAINING:
+            rng, _rng = jax.random.split(runner_state.rng)
+            test_metrics = jax.lax.cond(
+                runner_state.train_state.n_updates % int(config.NUM_UPDATES * config.TEST_INTERVAL)
+                == 0,
+                lambda _: self.get_test_metrics(runner_state.train_state, _rng),
+                lambda _: test_metrics,
+                operand=None,
+            )
+            # metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
+
+        # report on wandb if required
+        if config.WANDB_MODE != "disabled":
+            jax.experimental.io_callback(
+                wandb.log,
+                (),
+                train_metrics,
+                step=runner_state.train_state.timesteps,
+                # sharding=SingleDeviceSharding(jax.devices()[0]),
+            )
+            if test_metrics is not None:
+                jax.experimental.io_callback(
+                    wandb.log,
+                    (),
+                    {f"test/{k}": v for k, v in test_metrics.items()},
+                    step=runner_state.train_state.timesteps,
+                    # sharding=SingleDeviceSharding(jax.devices()[0]),
+                )
 
     def initial_state(self, rng: chex.PRNGKey):
         config = self.config
@@ -559,6 +600,7 @@ class Baseline:
 
         This is the body of the "for loop" that is done in `train`.
         """
+        jax.debug.print("Update step {}", _unused_update_index)
         config = self.config
 
         # train_state, memory_transitions, expl_state, test_metrics, rng = runner_state
@@ -638,14 +680,12 @@ class Baseline:
 
         # report on wandb if required
         if config.WANDB_MODE != "disabled":
-            from jax.sharding import SingleDeviceSharding
-
             jax.experimental.io_callback(
                 wandb.log,
                 (),
                 train_metrics,
                 step=runner_state.train_state.timesteps,
-                sharding=SingleDeviceSharding(jax.devices()[0]),
+                # sharding=SingleDeviceSharding(jax.devices()[0]),
             )
             if test_metrics is not None:
                 jax.experimental.io_callback(
@@ -653,7 +693,7 @@ class Baseline:
                     (),
                     {f"test/{k}": v for k, v in test_metrics.items()},
                     step=runner_state.train_state.timesteps,
-                    sharding=SingleDeviceSharding(jax.devices()[0]),
+                    # sharding=SingleDeviceSharding(jax.devices()[0]),
                 )
 
             # jax.experimental.io_callback(
@@ -1109,7 +1149,6 @@ def main(dict_config: omegaconf.DictConfig):
     from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
     from jax.experimental.shard import reshard, auto_axes  # noqa
 
-    num_seeds = config.NUM_SEEDS
     # todo: make this other argument configurable:
     # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
     data_parallel_devices = 1  # if doing data parallelism, controls # of gpus per seed.
@@ -1134,13 +1173,16 @@ def main(dict_config: omegaconf.DictConfig):
     # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
 
+    logger.info("starting to create and JIT the train_fn.")
+    t0 = time.time()
+
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
     train_fn = make_train(config)
 
-    if config.NUM_SEEDS > 1:
-        # todo: only vmap the train function if we're running multiple seeds to make it
-        # possible to use a progress bar.
-        train_fn = jax.vmap(train_fn, axis_name="seed")
+    # if config.NUM_SEEDS > 1:
+    # todo: only vmap the train function if we're running multiple seeds to make it
+    # possible to use a progress bar.
+    train_fn = jax.vmap(train_fn, axis_name="seed")
 
     train_fn = shard_map(
         train_fn,
@@ -1151,13 +1193,11 @@ def main(dict_config: omegaconf.DictConfig):
     )
 
     # Create a different RNG for each run
-    rngs = jax.random.split(rng, num_seeds)
+    rngs = jax.random.split(rng, config.NUM_SEEDS)
     jax.debug.visualize_array_sharding(
         jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
     )
 
-    logger.info("starting to JIT the train_fn.")
-    t0 = time.time()
     train_fn = jax.jit(train_fn).lower(rngs).compile()
     logger.info(f"Took {time.time() - t0} to JIT the train_fn.")
 
