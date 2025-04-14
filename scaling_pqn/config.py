@@ -41,7 +41,6 @@ class Config:
     USE_OPTIMISTIC_RESETS: Static[bool]
     MEMORY_WINDOW: Static[int]
 
-    # todo: move these out of here.
     OPTIMISTIC_RESET_RATIO: int
     TEST_NUM_STEPS: int
 

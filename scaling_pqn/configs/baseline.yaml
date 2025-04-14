@@ -40,7 +40,7 @@ EPS_DECAY: 0.1 # ratio of total updates
 NUM_MINIBATCHES: 4 # minibatches per epoch
 NUM_EPOCHS: 4 # minibatches per epoch
 NORM_INPUT: True
-NORM_TYPE: "batch_norm" # layer_norm or batch_norm
+NORM_TYPE: "layer_norm" # layer_norm or batch_norm
 HIDDEN_SIZE: 512
 NUM_LAYERS: 1
 NUM_RNN_LAYERS: 1

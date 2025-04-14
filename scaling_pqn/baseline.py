@@ -26,7 +26,6 @@ import rich.logging
 import rich.syntax
 import yaml
 from craftax.craftax_env import make_craftax_env_from_name
-from craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from flax.training.train_state import TrainState
 from flax.traverse_util import flatten_dict, unflatten_dict
 from gymnax.environments.environment import (  # noqa
@@ -46,11 +45,11 @@ from xtils.jitpp import Static
 
 import wandb
 from scaling_pqn.config import Config
+from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import (
     dataclass,
-    in_shard_map_context,
     register_dataclass,
     scan_with_progress,
 )
@@ -180,6 +179,7 @@ class Baseline:
     env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     env_params: EnvParams
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
+    test_env_params: EnvParams
     network: Static[RNNQNetwork]
     config: Config
     eps_scheduler: Static[optax.Schedule]
@@ -190,34 +190,9 @@ class Baseline:
         assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
             "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
         )
+        env, env_params, test_env, test_env_params = cls.make_envs(config)
+        network = cls.make_network(env, env_params, config)
 
-        basic_env = make_craftax_env_from_name(config.ENV_NAME, not config.USE_OPTIMISTIC_RESETS)
-        env_params = basic_env.default_params
-        log_env = LogWrapper(basic_env)
-        if config.USE_OPTIMISTIC_RESETS:
-            env = OptimisticResetVecEnvWrapper(
-                log_env,
-                num_envs=config.NUM_ENVS,
-                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS),
-            )
-            test_env = OptimisticResetVecEnvWrapper(
-                log_env,
-                num_envs=config.TEST_NUM_ENVS,
-                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
-            )
-        else:
-            env = BatchEnvWrapper(log_env, num_envs=config.NUM_ENVS)
-            test_env = BatchEnvWrapper(log_env, num_envs=config.TEST_NUM_ENVS)
-
-        network = RNNQNetwork(
-            action_dim=env.action_space(env_params).n,
-            hidden_size=config.HIDDEN_SIZE,
-            num_layers=config.NUM_LAYERS,
-            num_rnn_layers=config.NUM_RNN_LAYERS,
-            norm_type=config.NORM_TYPE,
-            norm_input=config.NORM_INPUT,
-            add_last_action=config.ADD_LAST_ACTION,
-        )
         eps_scheduler = optax.linear_schedule(
             config.EPS_START,
             config.EPS_FINISH,
@@ -241,9 +216,57 @@ class Baseline:
             env=env,
             env_params=env_params,
             test_env=test_env,
+            test_env_params=test_env_params,
             network=network,
             eps_scheduler=eps_scheduler,
             lr=lr,
+        )
+
+    @classmethod
+    def make_envs[TrainEnvParams: EnvParams, TestEnvParams: EnvParams](
+        cls, config: Config
+    ) -> tuple[
+        Environment[EnvState, TrainEnvParams],
+        TrainEnvParams,
+        Environment[EnvState, TestEnvParams],
+        TestEnvParams,
+    ]:
+        basic_env = make_craftax_env_from_name(
+            config.ENV_NAME, auto_reset=not config.USE_OPTIMISTIC_RESETS
+        )
+        log_env = LogWrapper(basic_env)
+        if config.USE_OPTIMISTIC_RESETS:
+            env = OptimisticResetVecEnvWrapper(
+                log_env,
+                num_envs=config.NUM_ENVS,
+                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS),
+            )
+            test_env = OptimisticResetVecEnvWrapper(
+                log_env,
+                num_envs=config.TEST_NUM_ENVS,
+                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
+            )
+        else:
+            env = BatchEnvWrapper(log_env, num_envs=config.NUM_ENVS)
+            test_env = BatchEnvWrapper(log_env, num_envs=config.TEST_NUM_ENVS)
+
+        env_params = basic_env.default_params
+        test_env_params = test_env.default_params
+
+        return env, env_params, test_env, test_env_params
+
+    @classmethod
+    def make_network(
+        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: Config
+    ):
+        return RNNQNetwork(
+            action_dim=env.action_space(env_params).n,
+            hidden_size=config.HIDDEN_SIZE,
+            num_layers=config.NUM_LAYERS,
+            num_rnn_layers=config.NUM_RNN_LAYERS,
+            norm_type=config.NORM_TYPE,
+            norm_input=config.NORM_INPUT,
+            add_last_action=config.ADD_LAST_ACTION,
         )
 
     def train(
@@ -251,31 +274,25 @@ class Baseline:
         rng: chex.PRNGKey,
         runner_state: RunnerState | None = None,
     ):
-        original_rng = rng[0] if rng.shape != () else rng
         runner_state = self.initial_state(rng) if runner_state is None else runner_state
 
-        env_steps_per_loop_iteration = self.config.NUM_ENVS * self.config.NUM_STEPS
-        # todo: this doesn't include the other devices if we're in a device mesh though.
-        if in_shard_map_context():
-            env_steps_per_loop_iteration = jax.lax.psum(
-                env_steps_per_loop_iteration, axis_name="batch"
-            )
-        current_epoch = runner_state.train_state.timesteps // env_steps_per_loop_iteration
+        env_steps_per_update_step = self.config.NUM_ENVS * self.config.NUM_STEPS
+        if get_mesh_axis_size("batch"):
+            # Use psum to get the total value (could also just multiply by the value, but eh)
+            env_steps_per_update_step = jax.lax.psum(env_steps_per_update_step, axis_name="batch")
+        # todo: Is this right? Should we add one if we're resuming?
+        current_update = runner_state.train_state.timesteps // env_steps_per_update_step
 
         runner_state, metrics = scan_with_progress(
-            lambda _runner_state, _update_index: self._update_step(
-                _runner_state,
-                _update_index,
-                original_rng=original_rng,
-            ),
+            self._update_step,
             init=runner_state,
-            xs=jnp.arange(current_epoch, self.config.NUM_UPDATES),
-            length=self.config.NUM_UPDATES - current_epoch,
+            xs=jnp.arange(current_update, self.config.NUM_UPDATES),
+            length=self.config.NUM_UPDATES - current_update,
             # progress bar args:
-            initial=current_epoch,
+            initial=current_update,
             total=self.config.NUM_UPDATES,
             disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-            unit_scale=env_steps_per_loop_iteration,
+            unit_scale=env_steps_per_update_step,
             unit="Environment steps",
             desc="Training...",
         )
@@ -533,8 +550,6 @@ class Baseline:
         self,
         runner_state: RunnerState,
         _unused_update_index: jax.Array,
-        *,
-        original_rng: jax.Array,
     ) -> tuple[RunnerState, Metrics]:
         config = self.config
 

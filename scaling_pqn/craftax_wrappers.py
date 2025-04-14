@@ -8,22 +8,24 @@ import chex
 import jax
 import jax.numpy as jnp
 from flax import struct
+from gymnax.environments.environment import Environment, EnvParams, EnvState, TEnvParams, TEnvState
 
 if typing.TYPE_CHECKING:
-    from craftax.craftax.craftax_state import EnvParams, EnvState
+    # from craftax.craftax.craftax_state import EnvParams, EnvState
     from craftax.craftax.envs.craftax_symbolic_env import (  # noqa
         CraftaxSymbolicEnv,
         CraftaxSymbolicEnvNoAutoReset,
     )
-
+else:
+    CraftaxSymbolicEnv, CraftaxSymbolicEnvNoAutoReset = Any, Any
 
 # idea: make this a frozen dataclass.
 
 
-class GymnaxWrapper:
+class GymnaxWrapper(Environment[TEnvState, TEnvParams]):
     """Base class for Gymnax wrappers."""
 
-    def __init__(self, env: CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset | GymnaxWrapper):
+    def __init__(self, env: Environment):
         self._env = env
         self._env.observation_space
 
@@ -39,7 +41,7 @@ class GymnaxWrapper:
         return self._env.default_params
 
     # provide proxy access to regular attributes of wrapped object
-    def __getattr__(self, name):
+    def __getattr__(self, name: str):
         return getattr(self._env, name)
 
 
