@@ -282,7 +282,7 @@ class Baseline:
         current_update = runner_state.train_state.timesteps // env_steps_per_update_step
 
         runner_state, metrics = scan_with_progress(
-            self._update_step,
+            self.update_step,
             init=runner_state,
             xs=jnp.arange(current_update, self.config.NUM_UPDATES),
             length=self.config.NUM_UPDATES - current_update,
@@ -544,11 +544,16 @@ class Baseline:
         return (expl_state, rng), transition
 
     # @jit
-    def _update_step(
+    def update_step(
         self,
         runner_state: RunnerState,
         _unused_update_index: jax.Array,
     ) -> tuple[RunnerState, Metrics]:
+        """Performs one round of gathering data followed by multiple epochs of training with that
+        data.
+
+        This is the body of the "for loop" that is done in `train`.
+        """
         config = self.config
 
         # train_state, memory_transitions, expl_state, test_metrics, rng = runner_state
@@ -598,7 +603,10 @@ class Baseline:
         assert isinstance(loss, jax.Array)
         assert isinstance(qvals, jax.Array)
 
-        train_state = train_state.replace(n_updates=train_state.n_updates + 1)
+        train_state = dataclasses.replace(
+            train_state,
+            n_updates=train_state.n_updates + 1,
+        )
         train_metrics = {
             "env_step": train_state.timesteps,
             "update_steps": train_state.n_updates,
@@ -728,7 +736,8 @@ class Baseline:
             batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
 
         train_state = train_state.apply_gradients(grads=grads)
-        train_state = train_state.replace(
+        train_state = dataclasses.replace(
+            train_state,
             grad_steps=train_state.grad_steps + 1,
             batch_stats=batch_stats,
         )

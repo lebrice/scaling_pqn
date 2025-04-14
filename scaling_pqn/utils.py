@@ -1,4 +1,5 @@
 import dataclasses
+import time
 import typing
 from collections.abc import Callable
 
@@ -84,7 +85,6 @@ def scan_with_progress[
     **kwargs,
 ) -> tuple[Carry, Out]:
     if in_shard_map_context():  # or in_vmap_context():
-        pass
         # pbar = tqdm.tqdm(
         #     initial=initial,
         #     total=total,
@@ -94,15 +94,19 @@ def scan_with_progress[
         #     desc=desc,
         #     **kwargs,
         # )
-        # original_fn = fn
+        original_fn = fn
 
-        # def _wrapped(carry, x, *args, **kwargs):
-        #     # from jax.sharding import SingleDeviceSharding
-        #     carry, out = original_fn(carry, x, *args, **kwargs)
-        #     jax.experimental.io_callback(pbar.update, jax.ShapeDtypeStruct((1,), bool))
-        #     return carry, out
+        def _wrapped(carry, x, *args, **kwargs):
+            # from jax.sharding import SingleDeviceSharding
+            before = jax.experimental.io_callback(time.time, (1,))
+            carry, out = original_fn(carry, x, *args, **kwargs)
+            after = jax.experimental.io_callback(time.time, (1,))
+            jax.debug.print("Step {}: {} steps per second", x, unit_scale / (after - before))
+            # jax.debug.print()
+            # jax.experimental.io_callback(pbar.update, jax.ShapeDtypeStruct((1,), bool))
+            return carry, out
 
-        # fn = _wrapped
+        fn = _wrapped
     else:
         fn = scan_tqdm(
             length,
@@ -146,8 +150,7 @@ def scan_tqdm(
     unit: Static[str] = "it",
     **kwargs,
 ) -> typing.Callable:
-    """
-    tqdm progress bar for a JAX scan
+    """Tqdm progress bar for a JAX scan.
 
     Parameters
     ----------
@@ -182,6 +185,7 @@ def scan_tqdm(
 
     def _scan_tqdm(func):
         """Decorator that adds a tqdm progress bar to `body_fun` used in `jax.lax.scan`.
+
         Note that `body_fun` must either be looping over `jnp.arange(n)`,
         or be looping over a tuple who's first element is `jnp.arange(n)`
         This means that `iter_num` is the current iteration number
@@ -247,8 +251,7 @@ def loop_tqdm(
     tqdm_type: str = "auto",
     **kwargs,
 ) -> typing.Callable:
-    """
-    tqdm progress bar for a JAX fori_loop
+    """Tqdm progress bar for a JAX fori_loop.
 
     Parameters
     ----------
@@ -271,10 +274,7 @@ def loop_tqdm(
     update_progress_bar, close_tqdm = build_tqdm(n, print_rate, tqdm_type, **kwargs)
 
     def _loop_tqdm(func):
-        """
-        Decorator that adds a tqdm progress bar to `body_fun`
-        used in `jax.lax.fori_loop`.
-        """
+        """Decorator that adds a tqdm progress bar to `body_fun` used in `jax.lax.fori_loop`."""
 
         def wrapper_progress_bar(i, val):
             if isinstance(val, PBar):
@@ -300,8 +300,7 @@ def build_tqdm(
     tqdm_type: str,
     **kwargs,
 ) -> tuple[typing.Callable, typing.Callable]:
-    """
-    Build the tqdm progress bar on the host
+    """Build the tqdm progress bar on the host.
 
     Parameters
     ----------
@@ -366,7 +365,7 @@ def build_tqdm(
         _pbar.close()
 
     def update_progress_bar(carry: typing.Any, iter_num: int, bar_id: int = 0):
-        """Updates tqdm from a JAX scan or loop"""
+        """Updates tqdm from a JAX scan or loop."""
 
         def _inner_init(_i, _carry):
             callback(_define_tqdm, bar_id, ordered=True)

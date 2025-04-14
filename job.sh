@@ -21,4 +21,4 @@ module load httpproxy/1.0
 # cd /tmp/scaling_pqn
 # git checkout $git_commit
 
-srun uv run --offline --frozen python scaling_pqn/train.py "$@"
+srun uv run --offline --frozen "$@"
