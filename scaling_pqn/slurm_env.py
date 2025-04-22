@@ -67,3 +67,9 @@ class SlurmDistributedEnv:
     @property
     def total_gpus(self) -> int:
         return self.num_tasks * self.gpus_per_task
+
+    @classmethod
+    def current(cls):
+        if "SLURM_JOB_ID" in os.environ:
+            return cls()
+        return None

@@ -49,18 +49,19 @@ logger = getLogger(__name__)
 def target_fn(queue: mp.Queue):
     run = None
 
-    contents, config = queue.get()
-    assert contents == "init"
-    print(f"Initializing with config {config}")
-    run = wandb.init(config=config)
-
+    command, args, kwargs = queue.get()
+    assert command == "init"
+    print(f"Calling wandb init with {args=}, {kwargs=}")
+    run = wandb.init(*args, **kwargs)
+    seed = run.config["seed"]  # fixme: required for now.
     # Wait for the `init` call.
     # Note: maybe the callbacks aren't being done in the right order?
     # So save the data of the log calls until `init` is received.
     while contents := queue.get():
         match contents:
+            # idea: could use a different kind of function for images and such
             case ("log", data, step):
-                print(f"Logging data for step {step}: {data}")
+                print(f"Logging data for seed {seed}: step {step}: {data}")
                 # logger.info("Logging data for step {}: data={}", step, data)
                 # if isinstance(step, jax.Array):
                 #     assert step.shape == ()
@@ -70,6 +71,7 @@ def target_fn(queue: mp.Queue):
                 run.log(data, step=step)
             case _:
                 raise ValueError(f"Unknown data sent to logging queue: {contents}")
+    run.finish()
 
 
 @register_dataclass
@@ -77,13 +79,14 @@ def target_fn(queue: mp.Queue):
 class Run:
     queue: Static[mp.Queue]
     process: Static[mp.Process]
+    multirun: int = False
 
     # @jax.custom_batching.custom_vmap
     @staticmethod
     def for_seed(seed: int):
         # with jax.disable_jit():
         run = Run.new()
-        run.init({"seed": seed})
+        run.init(config={"seed": seed})
         return run
 
     # @for_seed.def_vmap
@@ -101,13 +104,15 @@ class Run:
             queue = mp.Queue()
             process = Process(args=(queue,), target=target_fn)
             process.start()
-        return cls(queue=queue, process=process)
+        return cls(queue=queue, process=process, multirun=False)
 
-    def init(self, config: dict):
+    def init(self, *args, **kwargs):
         """Ask the subprocess to run `wandb.init(config=config)`"""
         # self.pipe.send(("init", config))
         # self.queue.put(("init", config))
-        jax.experimental.io_callback(lambda _config: self.queue.put(("init", _config)), (), config)
+        jax.experimental.io_callback(
+            lambda _args, _kwargs: self.queue.put(("init", _args, _kwargs)), (), args, kwargs
+        )
         # todo: How to make a dependency on the result of the callback to force it to finish before continuing?
         # return self and thing
 
@@ -121,18 +126,23 @@ class Run:
             lambda _data, _step: self.queue.put(("log", _data, _step)), (), data, step
         )
 
+    def _close(self):
+        if self.process.is_alive():
+            self.queue.put(None)
+            self.process.join()
+            self.queue.close()
+
+    def __del__(self):
+        self._close()
+
     def close(self):
         """Close the wandb run."""
 
         # self.pipe.close()
         # self.process.join()
-        def _close_pipe_and_join_process():
-            self.queue.put(None)
-            self.process.join()
-            self.queue.close()
 
-        _close_pipe_and_join_process()
-        # jax.experimental.io_callback(_close_pipe_and_join_process, ())
+        # _close_pipe_and_join_process()
+        jax.experimental.io_callback(self._close, ())
         # jax.experimental.io_callback(
         #     lambda foo: self.process.join(), (), result
         # )  # input is None, doesn't really matter, but used to make a dependency in the order.
@@ -195,20 +205,37 @@ def custom_vmap[**P, OutT](fn: Callable[P, OutT]) -> Callable[P, OutT]:
 RUN_OBJECTS: dict[int, Run] = {}
 
 
-@custom_vmap
+# @custom_vmap
 def wandb_init(seed: int):
     run = Run.for_seed(seed)
     run.init({"seed": seed})
     return run
 
 
-assert isinstance(wandb_init, jax.custom_batching.custom_vmap)
+# assert isinstance(wandb_init, jax.custom_batching.custom_vmap)
 
 
-@wandb_init.def_vmap
-def wandb_init_vmap(axis_size: int, in_batched, seeds):
-    return Runs(runs=tuple([Run.for_seed(seed) for seed in seeds])), False
-    # assert False, (axis_size, in_batched, seeds)
+# def map_target_fn(shared_queue: mp.Queue, n_seeds: int):
+#     """This function is called in the child process."""
+#     # run = wandb.init()
+#     # run = wandb.init(**kwargs)
+#     # run = wandb.init(config=config
+#     print(shared_queue.get())
+
+
+# @wandb_init.def_vmap
+# def wandb_init_vmap(axis_size: int, in_batched, seeds):
+#     # result = Runs(runs=tuple([Run.for_seed(seed) for seed in seeds]))
+#     # queues = [r.queue for r in result.runs]
+#     # processes = [r.process for r in result.runs]
+#     shared_queue = mp.Queue()
+#     process = mp.Process(target=target_fn, args=(shared_queue,))
+#     result = Run(
+#         queue=shared_queue, process=process, multirun=axis_size
+#     )  # seems like we really need to give the same structure as the original fn
+#     output_is_batched = jax.tree.map(lambda v: True, result)
+#     return result, output_is_batched
+#     # assert False, (axis_size, in_batched, seeds)
 
 
 # @custom_vmap
@@ -228,40 +255,48 @@ def wandb_init_vmap(axis_size: int, in_batched, seeds):
 
 def train(seed, run: Run | Runs):
     rng = jax.random.key(seed)
-    # run = Run.for_seed(seed)
-    _config = {"seed": seed}
+    # config = {"seed": seed}
     # run = wandb_init(seed)
-    # run.init(config)
+    # run.init(config=config)
+    # if not isinstance(run, Run):
+    #     run = run[seed]
 
     def _train_step(carry: jax.Array, step_index: jax.Array):
         step_rng = jax.random.fold_in(rng, step_index)
         value = carry * jax.random.uniform(step_rng)
         run.log({"value": value}, step=step_index)
-        jax.debug.print("Step {}: {}", step_index, value)
+        # jax.debug.print("Step {}: {}", step_index, value)
         return carry + 1, value
 
     carry, values = jax.lax.scan(_train_step, init=jnp.zeros(1), xs=jnp.arange(5), length=5)
     jax.debug.print("Final carry: {} values: {}", carry, values)
-
-    return carry, values
+    # run.close()
+    return (carry, values), run
 
 
 def test():
-    _seeds = [1, 2, 3]
+    seeds = [0, 1]
     jit = True
-    train_fn = train
+    # train_fn = train
+    # if jit:
+    #     train_fn = jax.jit(train_fn, static_argnums=1)
+    # result, run = train_fn(seeds[0])
+    # print(result)
+    # run.close()
+
+    wandb_runs = Runs(runs=tuple([Run.for_seed(seed) for seed in seeds]))
+
+    def train_fn(rngs):
+        return train(rngs, wandb_runs)
+
     if jit:
         train_fn = jax.jit(train_fn)
-    run = Run.for_seed(1)
-    result = train_fn(1, run)
-    print(result)
-    run.close()
 
     # wandb_runs = jax.vmap(wandb_init)(jnp.asarray(seeds))
-    # wandb_runs = Runs(runs=tuple([Run.for_seed(seed) for seed in seeds]))
-    # wandb_runs.close()
-    # results = jax.vmap(train_fn, in_axes=0)(jnp.asarray(seeds), wandb_runs)
-    # print(results)
+    # wandb_runs = [Run.for_seed(seed) for seed in seeds]
+    results, runs = jax.vmap(train_fn, in_axes=0)(jnp.asarray(seeds))
+    print(results)
+    runs.close()
 
 
 def setup_logging(local_rank: int, num_processes: int, verbose: int):

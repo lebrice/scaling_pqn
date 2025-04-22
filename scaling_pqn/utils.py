@@ -1,15 +1,15 @@
 import dataclasses
+import os
 import typing
 from collections.abc import Callable
 
 import chex
 import jax
-import jax.experimental
-import tqdm.auto
-import tqdm.notebook
-import tqdm.std
+import tqdm
+from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.debug import callback
-from jax.sharding import AbstractMesh, get_abstract_mesh
+from jax.sharding import AbstractMesh, Mesh, get_abstract_mesh
+from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static, is_annotated_static
 
 
@@ -401,3 +401,20 @@ def build_tqdm(
         return result
 
     return update_progress_bar, close_tqdm
+
+
+def save_params(params: dict, filename: str | os.PathLike) -> None:
+    flattened_dict = flatten_dict(params, sep=",")
+    save_file(flattened_dict, filename)  # type: ignore
+
+
+def load_params(filename: str | os.PathLike) -> dict:
+    flattened_dict = load_file(filename)
+    return unflatten_dict(flattened_dict, sep=",")
+
+
+def get_mesh_axis_size(axis_name: str, mesh: Mesh | AbstractMesh | None = None) -> int | None:
+    mesh = mesh if mesh is not None else get_abstract_mesh()
+    if axis_name not in mesh.axis_names:
+        return None
+    return mesh.axis_sizes[mesh.axis_names.index(axis_name)]
