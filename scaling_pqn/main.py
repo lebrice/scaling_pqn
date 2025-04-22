@@ -8,11 +8,11 @@ from pathlib import Path
 import hydra
 import jax
 import jax.experimental
-import jax.numpy as jnp
 import omegaconf
 import rich
 import rich.logging
 import rich.syntax
+import tqdm
 import yaml
 from gymnax.environments.environment import (  # noqa
     Environment,
@@ -32,10 +32,10 @@ from jax.sharding import (
 from omegaconf import OmegaConf
 
 import wandb
-from scaling_pqn.baseline import Baseline, Metrics, RunnerState
+from scaling_pqn.baseline import Baseline, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
-from scaling_pqn.utils import get_mesh_axis_size, scan_with_progress
+from scaling_pqn.utils import get_mesh_axis_size
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ SLURM_ENV = SlurmDistributedEnv.current()
 @hydra.main(version_base=None, config_path="./configs", config_name="config")
 def main(dict_config: omegaconf.DictConfig):
     # save_path = Path(config["SAVE_PATH"])
-    log_level = dict_config.get("LOG_LEVEL", 1)
+    log_level = dict_config.get("LOG_LEVEL", 2)
     if SLURM_ENV:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
         task_gpus = list(range(SLURM_ENV.gpus_per_task))
@@ -151,7 +151,10 @@ def main(dict_config: omegaconf.DictConfig):
     initial_state_fn = jax.jit(initial_state_fn).lower(rng).compile()
     step_fn = jax.jit(step_fn)
     logger.info(f"Took {time.time() - _start} to JIT the training functions.")
+    logger.info("Creating initial state.")
+    # TODO: Have to double-check that each worker is gathering different data.
     runner_state: RunnerState = initial_state_fn(rng)
+    jax.debug.visualize_array_sharding(runner_state.expl_state.obs)
 
     env_steps_per_update_step = algo.config.NUM_ENVS * algo.config.NUM_STEPS
     if data_parallel_devices > 1:
@@ -165,38 +168,39 @@ def main(dict_config: omegaconf.DictConfig):
     # todo: should we shard_map here instead of around `train`?
     # Perhaps we'd get the progress bar and wandb logging to work then, no?
 
-    def iteration(
-        runner_state: RunnerState,
-        step: jax.Array,
-    ) -> tuple[RunnerState, Metrics]:
-        t0 = time.time()
-        runner_state, metrics = step_fn(runner_state, step)
-        metrics = jax.block_until_ready(metrics)
-        time_taken = time.time() - t0
-        jax.debug.print(
-            "Step {} took {} seconds. Timesteps: {}",
-            step,
-            time_taken,
-            runner_state.train_state.timesteps,
-        )
-        if jax.process_index() == 0:
-            jax.debug.print("Metrics: {}", metrics["returned_episode_returns"])
-
-        return runner_state, metrics
-
-    runner_state, metrics = scan_with_progress(
-        iteration,
-        init=runner_state,
-        xs=jnp.arange(current_update, algo.config.NUM_UPDATES),
-        length=algo.config.NUM_UPDATES - current_update,
-        # progress bar args:
+    for step in tqdm.tqdm(
+        range(current_update, algo.config.NUM_UPDATES),
         initial=current_update,
         total=algo.config.NUM_UPDATES,
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
         unit_scale=env_steps_per_update_step,
         unit="Environment steps",
         desc="Training...",
-    )
+    ):
+        t0 = time.time()
+        runner_state, metrics = step_fn(runner_state, step)
+        metrics = jax.block_until_ready(metrics)
+        time_taken = time.time() - t0
+        print(f"Step {step} took {time_taken} seconds.")
+        if jax.process_index() == 0:
+            print(f"Metrics: {metrics['returned_episode_returns']}")
+
+        # todo: Only log from the first GPU in each data-parallel group.
+        wandb.log(metrics, step=step)
+
+    # runner_state, metrics = scan_with_progress(
+    #     iteration,
+    #     init=runner_state,
+    #     xs=jnp.arange(current_update, algo.config.NUM_UPDATES),
+    #     length=algo.config.NUM_UPDATES - current_update,
+    #     # progress bar args:
+    #     initial=current_update,
+    #     total=algo.config.NUM_UPDATES,
+    #     disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+    #     unit_scale=env_steps_per_update_step,
+    #     unit="Environment steps",
+    #     desc="Training...",
+    # )
 
     results = {"runner_state": runner_state, "metrics": metrics}
 
