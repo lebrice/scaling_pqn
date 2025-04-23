@@ -10,4 +10,4 @@ fi;
 GIT_COMMIT=`git rev-parse HEAD`
 # todo: pass the commit as part of the job arguments, so it can
 # be used to checkout the repo at that commit when running the job.
-sbatch --parsable "$@"
+exec sbatch "$@"
