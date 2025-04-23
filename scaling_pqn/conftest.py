@@ -1,3 +1,5 @@
+import functools
+import logging
 import shlex
 from pathlib import Path
 from typing import Any
@@ -7,9 +9,12 @@ import jax
 import numpy as np
 import pytest
 from hydra import compose, initialize
+from omegaconf import DictConfig
 from tensor_regression.stats import get_simple_attributes
 
-from scaling_pqn.config import Config
+from scaling_pqn.baseline import Baseline
+
+logger = logging.getLogger(__name__)
 
 
 @pytest.fixture
@@ -39,9 +44,22 @@ def flatten_dict(d: dict[str, Any]):
 
 
 @pytest.fixture
-def overrides(request: pytest.FixtureRequest):
+def algo_config(request: pytest.FixtureRequest):
     # The 'param' attribute on the request fixture is only set when using parametrize with indirect=True.
-    default_overrides = ["WANDB_MODE=disabled"]
+    default_algo_config = "baseline"
+    algo_config_param = getattr(request, "param", default_algo_config)
+    assert isinstance(algo_config_param, str)
+    return algo_config_param
+
+
+@pytest.fixture
+def overrides(
+    request: pytest.FixtureRequest,
+    algo_config: str,
+):
+    # The 'param' attribute on the request fixture is only set when using parametrize with indirect=True.
+    default_overrides = [f"algo={algo_config}"] if algo_config else []
+    default_overrides += ["WANDB_MODE=disabled"]
     overrides_list_or_str: str | list[str] = getattr(request, "param", default_overrides)
     if isinstance(overrides_list_or_str, str):
         return shlex.split(overrides_list_or_str)
@@ -51,18 +69,28 @@ def overrides(request: pytest.FixtureRequest):
 @pytest.fixture
 def config_name(request: pytest.FixtureRequest):
     # The 'param' attribute on the request fixture is only set when using parametrize with indirect=True.
-    default_config_name = "baseline"
+    default_config_name = "config"
     config_name_param = getattr(request, "param", default_config_name)
     assert isinstance(config_name_param, str)
     return config_name_param
 
 
 @pytest.fixture
-def config(config_name: str, overrides: list[str]):
+def algo(config_name: str, overrides: list[str]):
     # We want > 1 update for testing.
     with initialize(version_base=None, config_path="./configs"):
         # config is relative to a module
+        logger.info(f"Creating config with overrides: {overrides}")
         cfg = compose(config_name=config_name, overrides=overrides)
         config = hydra.utils.instantiate(cfg)
-        assert isinstance(config, Config)
-        yield config
+        assert isinstance(config, DictConfig)
+        assert isinstance(config["algo"], functools.partial)
+        algo = config["algo"]()
+
+        assert isinstance(algo, Baseline)
+        yield algo
+
+
+@pytest.fixture
+def config(algo: Baseline):
+    yield algo.config

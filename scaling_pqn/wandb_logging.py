@@ -22,7 +22,8 @@ import rich.logging
 from xtils.jitpp import Static
 
 import wandb
-from scaling_pqn.baseline import SLURM_ENV
+from scaling_pqn.main import SLURM_ENV
+from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import register_dataclass
 
 logger = getLogger(__name__)
@@ -326,6 +327,7 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
 
 if __name__ == "__main__":
     mp.set_start_method("spawn", force=True)
+    SLURM_ENV = SlurmDistributedEnv.current()
     log_level = 2
     if SLURM_ENV:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)

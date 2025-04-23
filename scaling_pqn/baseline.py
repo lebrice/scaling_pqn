@@ -25,10 +25,7 @@ from gymnax.environments.environment import (  # noqa
     TEnvParams,
     TEnvState,
 )
-from jax.experimental.shard_map import shard_map
 from jax.sharding import (
-    PartitionSpec,
-    get_abstract_mesh,
     set_mesh,  # noqa
 )
 from xtils.jitpp import Static
@@ -153,9 +150,9 @@ def make_train(config: Config):
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Baseline:
-    env: Static[Environment[EnvState, EnvParams]]
+    env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     env_params: EnvParams
-    test_env: Static[Environment[EnvState, EnvParams]]
+    test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
     network: Static[RNNQNetwork]
     config: Config
@@ -286,47 +283,7 @@ class Baseline:
 
         return {"runner_state": runner_state, "metrics": metrics}
 
-    def iteration(self, runner_state: RunnerState, update_index: jax.Array):
-        distributed_update_step = shard_map(
-            self.update_step,
-            mesh=get_abstract_mesh(),
-            in_specs=(PartitionSpec("seed"), PartitionSpec("seed")),
-            out_specs=(PartitionSpec("seed"), PartitionSpec("seed")),
-            check_rep=False,
-        )
-        runner_state, train_metrics = distributed_update_step(runner_state, update_index)
-        config = self.config
-
-        if config.TEST_DURING_TRAINING:
-            rng, _rng = jax.random.split(runner_state.rng)
-            test_metrics = jax.lax.cond(
-                runner_state.train_state.n_updates % int(config.NUM_UPDATES * config.TEST_INTERVAL)
-                == 0,
-                lambda _: self.get_test_metrics(runner_state.train_state, _rng),
-                lambda _: test_metrics,
-                operand=None,
-            )
-            # metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
-
-        # report on wandb if required
-        if config.WANDB_MODE != "disabled":
-            jax.experimental.io_callback(
-                wandb.log,
-                (),
-                train_metrics,
-                step=runner_state.train_state.timesteps,
-                # sharding=SingleDeviceSharding(jax.devices()[0]),
-            )
-            if test_metrics is not None:
-                jax.experimental.io_callback(
-                    wandb.log,
-                    (),
-                    {f"test/{k}": v for k, v in test_metrics.items()},
-                    step=runner_state.train_state.timesteps,
-                    # sharding=SingleDeviceSharding(jax.devices()[0]),
-                )
-
-    def initial_state(self, rng: chex.PRNGKey):
+    def initial_state(self, rng: chex.PRNGKey, env_seed: chex.PRNGKey):
         config = self.config
         env = self.env
         env_params = self.env_params
@@ -349,19 +306,20 @@ class Baseline:
 
         # TRAINING LOOP
 
-        rng, _rng = jax.random.split(rng)
+        # rng, _rng = jax.random.split(rng)
+        test_metrics_key, initial_expl_key = jax.random.split(env_seed)
         test_metrics = self.get_test_metrics(
             train_state,
-            _rng,
+            test_metrics_key,
             # config=config,
             # network=network,
             # test_env=test_env,
             # env_params=env_params,
         )
 
-        rng, _rng = jax.random.split(rng)
+        # rng, _rng = jax.random.split(rng)
         expl_state = ExplorationState.init(
-            _rng,
+            env_key=initial_expl_key,
             env=env,
             env_params=env_params,
             network=network,
@@ -371,7 +329,7 @@ class Baseline:
         # step randomly to have the initial memory window
         rng, _rng = jax.random.split(rng)
         env_steps_per_loop_iteration = config["NUM_ENVS"] * config["NUM_STEPS"]
-
+        # TODO: Seems like there are `config.NUM_STEPS` extra steps being done here that aren't even used later.
         (expl_state, rng), memory_transitions = scan_with_progress(
             lambda expl_state_and_rng, _update_index: self._random_step(
                 expl_state_and_rng,
@@ -411,14 +369,14 @@ class Baseline:
         network = self.network
         test_env = self.test_env
         env_params = self.env_params
-        if not config.get("TEST_DURING_TRAINING", False):
+        if not config.TEST_DURING_TRAINING:
             return None
 
         rng, _rng = jax.random.split(rng)
         init_obs, env_state = test_env.reset(_rng, env_params)
-        init_done = jnp.zeros((config["TEST_NUM_ENVS"]), dtype=bool)
-        init_action = jnp.zeros((config["TEST_NUM_ENVS"]), dtype=int)
-        init_hs = network.initialize_carry(config["TEST_NUM_ENVS"])  # (n_envs, hs_size)
+        init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
+        init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
+        init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
         step_state = (
             ExplorationState(
                 hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state

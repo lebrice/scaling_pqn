@@ -1,7 +1,0 @@
-defaults:
-  - baseline
-  - _self_
-
-PROJECT: "scaling_pqn"
-ALG_NAME: "pqn_rnn_scaled"
-NUM_ENVS: 1024 # parallel environments

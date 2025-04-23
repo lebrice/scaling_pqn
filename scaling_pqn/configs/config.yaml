@@ -1,5 +1,6 @@
 defaults:
   - algo: baseline
+  - _self_
 
 hydra:
   run:

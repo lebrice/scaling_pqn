@@ -32,7 +32,7 @@ from jax.sharding import (
 from omegaconf import OmegaConf
 
 import wandb
-from scaling_pqn.baseline import Baseline, RunnerState
+from scaling_pqn.baseline import Baseline, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import get_mesh_axis_size
@@ -46,7 +46,7 @@ SLURM_ENV = SlurmDistributedEnv.current()
 def main(dict_config: omegaconf.DictConfig):
     # save_path = Path(config["SAVE_PATH"])
     log_level = dict_config.get("LOG_LEVEL", 2)
-    if SLURM_ENV:
+    if SLURM_ENV and SLURM_ENV.num_tasks > 1:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
         task_gpus = list(range(SLURM_ENV.gpus_per_task))
         jax.distributed.initialize(local_device_ids=task_gpus)
@@ -63,6 +63,17 @@ def main(dict_config: omegaconf.DictConfig):
     assert isinstance(algo, Baseline)
     config = algo.config
 
+    if jax.process_index() == 0:
+        if SLURM_ENV:
+            print("Distributed env:")
+            rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(SLURM_ENV)), lexer="yaml"))
+        print("Config:")
+        rich.print(rich.syntax.Syntax(yaml.dump(_config_dict), lexer="yaml"))
+
+    return main_loop(algo, config)
+
+
+def main_loop(algo: Baseline, config: Config) -> Results:
     # If we didn't use srun and used more than one task per node
     # (e.g. one task per GPU, we would use this):
     # task_gpus = list(
@@ -73,16 +84,9 @@ def main(dict_config: omegaconf.DictConfig):
     # )
     # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
     # doesn't quite work in Jax.
-
     print("Starting.")
-
-    if jax.process_index() == 0:
-        if SLURM_ENV:
-            print("Distributed env:")
-            rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(SLURM_ENV)), lexer="yaml"))
-        print("Config:")
-        rich.print(rich.syntax.Syntax(yaml.dump(_config_dict), lexer="yaml"))
-
+    logger.info(f"Algo: {algo}")
+    logger.info(f"Config: {config}")
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
     rng = jax.random.key(config.SEED)
@@ -115,46 +119,62 @@ def main(dict_config: omegaconf.DictConfig):
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
 
     # todo: support loading the initial state from a checkpoint.
+    # todo: wandb.init with multiple runs.
+    # from scaling_pqn.wandb_logging import Runs, Run
+
     # wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
 
     initial_state_fn = algo.initial_state
     step_fn = algo.update_step
 
-    rng = jax.random.split(rng, config.NUM_SEEDS)
-    jax.debug.visualize_array_sharding(
-        jax.device_put(rng, jax.NamedSharding(mesh, PartitionSpec("seed")))
-    )
+    from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
+    from jax.experimental.shard import reshard, auto_axes, explicit_axes  # noqa
+
+    env_seeds = jax.random.split(rng, data_parallel_devices)
+
     # todo: Should we always vmap? Or only with num_seeds > 1 ?
     if config.NUM_SEEDS >= 1:
         # todo: only vmap the train function if we're running multiple seeds to make it
         # possible to use a progress bar.
-        # train_fn = jax.vmap(train_fn, axis_name="seed")
-        initial_state_fn = jax.vmap(initial_state_fn, axis_name="seed")
+        rng = jax.random.split(rng, config.NUM_SEEDS)
+
+        env_seeds = jax.vmap(jax.random.split, in_axes=(0, None))(rng, data_parallel_devices)
+        # env_seeds = jax.random.split(jax.random.key(123), data_parallel_devices)
+
+        initial_state_fn = jax.vmap(initial_state_fn, in_axes=(0, 0), axis_name="seed")
+        # initial_state_fn = jax.vmap(initial_state_fn, in_axes=(None, 0), axis_name="batch")
+
         step_fn = jax.vmap(step_fn, axis_name="seed")
+        jax.debug.visualize_array_sharding(
+            jax.device_put(rng, jax.NamedSharding(mesh, PartitionSpec("seed")))
+        )
 
     if data_parallel_devices > 1:
         initial_state_fn = shard_map(
             initial_state_fn,
             mesh=mesh,
-            in_specs=PartitionSpec("seed"),
+            in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
             out_specs=PartitionSpec("seed"),
             check_rep=False,
         )
+        # todo: Should actually have a 2d initial state (seed, batch) instead of just (seed), no?
         step_fn = shard_map(
             step_fn,
             mesh=mesh,
-            in_specs=PartitionSpec("seed", "batch"),
-            out_specs=PartitionSpec("seed", "batch"),
+            in_specs=(PartitionSpec("seed"), PartitionSpec()),
+            out_specs=(PartitionSpec("seed"), PartitionSpec()),
             check_rep=False,
         )
-    _start = time.time()
-    initial_state_fn = jax.jit(initial_state_fn).lower(rng).compile()
-    step_fn = jax.jit(step_fn)
-    logger.info(f"Took {time.time() - _start} to JIT the training functions.")
+    if config.get("jit", False):
+        _start = time.time()
+        initial_state_fn = jax.jit(initial_state_fn).lower(rng, env_seeds).compile()
+        step_fn = jax.jit(step_fn)
+        logger.info(f"Took {time.time() - _start} to JIT the training functions.")
+
     logger.info("Creating initial state.")
     # TODO: Have to double-check that each worker is gathering different data.
-    runner_state: RunnerState = initial_state_fn(rng)
-    jax.debug.visualize_array_sharding(runner_state.expl_state.obs)
+    runner_state: RunnerState = initial_state_fn(rng, env_seeds)
+    jax.debug.visualize_array_sharding(runner_state.rng)
 
     env_steps_per_update_step = algo.config.NUM_ENVS * algo.config.NUM_STEPS
     if data_parallel_devices > 1:

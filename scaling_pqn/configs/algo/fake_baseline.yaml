@@ -1,0 +1,7 @@
+defaults:
+  - baseline
+  - _self_
+_target_: scaling_pqn.baseline_test.FakeBaseline.from_config
+_partial_: true
+config:
+  _target_: scaling_pqn.config.Config

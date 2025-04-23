@@ -1,22 +1,69 @@
+import dataclasses
+import functools
 import time
 
 import hydra
 import jax
+import jax.numpy as jnp
 import pytest
 import rich
 from hydra import compose, initialize
+from jax import Array
+from omegaconf import DictConfig
 from tensor_regression import TensorRegressionFixture
 
-from scaling_pqn.baseline import make_train
+from scaling_pqn.baseline import Baseline, CustomTrainState, Metrics, RunnerState
 from scaling_pqn.config import Config
-from scaling_pqn.conftest import config_name, flatten_dict, overrides
+from scaling_pqn.conftest import algo_config, config_name, flatten_dict, overrides
+from scaling_pqn.utils import register_dataclass
 
 
-@pytest.mark.parametrize(config_name.__name__, ["baseline"], indirect=True)
+@register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FakeBaseline(Baseline):
+    """Fake algorithms for testing purposes."""
+
+    def initial_state(self, rng: Array):
+        return super().initial_state(rng)
+
+    def get_test_metrics(self, train_state: CustomTrainState, rng: Array):
+        rng_a, rng_b = jax.random.split(rng, 2)
+        return {
+            "returned_episode": jnp.ones(1),
+            "returned_episode_lengths": jax.random.randint(
+                rng_b,
+                shape=(self.config.TEST_NUM_ENVS,),
+                minval=1,
+                maxval=self.config.TEST_NUM_STEPS,
+            ).mean(),
+            "returned_episode_returns": jax.random.uniform(
+                rng_b, shape=(self.config.TEST_NUM_ENVS,)
+            ).mean(),
+        }
+
+    def update_step(
+        self, runner_state: RunnerState, _unused_update_index: Array
+    ) -> tuple[RunnerState, Metrics]:
+        steps_per_iter = self.config.NUM_ENVS * self.config.NUM_STEPS
+        runner_state = dataclasses.replace(
+            runner_state,
+            train_state=dataclasses.replace(
+                runner_state.train_state,
+                params=jax.tree.map(lambda v: v + 0.1, runner_state.train_state.params),
+                timesteps=runner_state.train_state.timesteps + steps_per_iter,
+                step=runner_state.train_state.step + 1,
+            ),
+        )
+        metrics = runner_state.test_metrics
+        return runner_state, metrics
+
+
+@pytest.mark.parametrize(config_name.__name__, ["config"], indirect=True)
+@pytest.mark.parametrize(algo_config.__name__, ["fake_baseline", "baseline"], indirect=True)
 @pytest.mark.parametrize(
     overrides.__name__,
     [
-        "NUM_ENVS=10 NUM_STEPS=10 NUM_MINIBATCHES=2 TOTAL_TIMESTEPS=100",
+        "algo.config.NUM_ENVS=10 algo.config.NUM_STEPS=10 algo.config.NUM_MINIBATCHES=2 algo.config.TOTAL_TIMESTEPS=100",
         # "NUM_ENVS=128 NUM_STEPS=100 TOTAL_TIMESTEPS=10_000",
     ],
     indirect=True,
@@ -29,15 +76,25 @@ class TestBaseline:
             cfg = compose(config_name=config_name, overrides=overrides)
             # Try to instantiate this dataclass from the dict contents. If it works, then great.
             config = hydra.utils.instantiate(cfg)
-            assert isinstance(config, Config)
+            assert isinstance(config, dict | DictConfig)
+            assert isinstance(config["algo"], functools.partial)
+            algo = config["algo"]()
+            assert isinstance(algo, Baseline)
+            assert isinstance(algo.config, Config)
 
     @pytest.mark.parametrize("seed", [23])
     @pytest.mark.parametrize("jit", [True, False], ids=["jit", "no_jit"])
     def test_result_is_reproducible(
-        self, config: Config, seed: int, tensor_regression: TensorRegressionFixture, jit: bool
+        self,
+        algo: Baseline,
+        algo_config: str,
+        seed: int,
+        tensor_regression: TensorRegressionFixture,
+        jit: bool,
     ):
-        rich.print(config)
-        train_fn = make_train(config)
+        rich.print(algo.config)
+        assert False, (algo_config, type(algo))
+        train_fn = algo.train
         rng = jax.random.key(seed)
         if jit:
             t0 = time.time()
