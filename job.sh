@@ -17,8 +17,8 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 module load httpproxy/1.0
 
 # todo: prevent changes in $HOME from messing up pending jobs.
-# git clone ~/repos/scaling_pqn /tmp/scaling_pqn
-# cd /tmp/scaling_pqn
-# git checkout $git_commit
+git clone ~/repos/scaling_pqn /tmp/scaling_pqn
+cd /tmp/scaling_pqn
+git checkout $GIT_COMMIT
 
 srun uv run --offline --frozen "$@"
