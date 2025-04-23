@@ -35,7 +35,6 @@ from scaling_pqn.config import Config
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.utils import (
-    dataclass,
     get_mesh_axis_size,
     register_dataclass,
     scan_with_progress,
@@ -128,7 +127,8 @@ class Metrics(TypedDict):
     update_steps: int
 
 
-@dataclass
+@register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class RunnerState:
     train_state: CustomTrainState
     memory_transitions: Transition  # (removed)
@@ -383,6 +383,7 @@ class Baseline:
             ),
             _rng,
         )
+        print(jax.typeof(step_state))
         step_state, infos = jax.lax.scan(
             lambda expl_state_and_rng, _step_index: self._greedy_env_step(
                 expl_state_and_rng,
@@ -713,7 +714,7 @@ class Baseline:
 
         return (train_state, rng), (loss, qvals)
 
-    @jax.jit
+    # @jax.jit
     def _learn_phase(
         self,
         carry: tuple[CustomTrainState, chex.PRNGKey],
@@ -746,12 +747,12 @@ class Baseline:
         )(train_state.params)
         batch_stats = updates["batch_stats"]
 
-        if get_mesh_axis_size("batch"):  # Using data parallelism
-            # todo: would be nice to always be able to do this, but unfortunately
-            # if we're not in a shard-map context this mean errors out because there is no 'batch' axis.
-            grads = jax.lax.pmean(grads, axis_name="batch")
-            # todo: what to do about the batch statistics though? Is averaging them ok?
-            batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
+        # if get_mesh_axis_size("batch"):  # Using data parallelism
+        # todo: would be nice to always be able to do this, but unfortunately
+        # if we're not in a shard-map context this mean errors out because there is no 'batch' axis.
+        grads = jax.lax.pmean(grads, axis_name="batch")
+        # todo: what to do about the batch statistics though? Is averaging them ok?
+        batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
 
         train_state = train_state.apply_gradients(grads=grads)
         train_state = dataclasses.replace(

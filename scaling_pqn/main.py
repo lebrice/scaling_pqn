@@ -124,57 +124,48 @@ def main_loop(algo: Baseline, config: Config) -> Results:
 
     # wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
 
-    initial_state_fn = algo.initial_state
-    step_fn = algo.update_step
-
     from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
     from jax.experimental.shard import reshard, auto_axes, explicit_axes  # noqa
 
-    env_seeds = jax.random.split(rng, data_parallel_devices)
+    rngs = jax.random.split(rng, config.NUM_SEEDS)
+    env_seeds = jax.vmap(jax.random.split, in_axes=(0, None))(rngs, data_parallel_devices)
 
-    # todo: Should we always vmap? Or only with num_seeds > 1 ?
-    if config.NUM_SEEDS >= 1:
-        # todo: only vmap the train function if we're running multiple seeds to make it
-        # possible to use a progress bar.
-        rng = jax.random.split(rng, config.NUM_SEEDS)
-
-        env_seeds = jax.vmap(jax.random.split, in_axes=(0, None))(rng, data_parallel_devices)
-        # env_seeds = jax.random.split(jax.random.key(123), data_parallel_devices)
-
-        initial_state_fn = jax.vmap(initial_state_fn, in_axes=(0, 0), axis_name="seed")
-        # initial_state_fn = jax.vmap(initial_state_fn, in_axes=(None, 0), axis_name="batch")
-
-        step_fn = jax.vmap(step_fn, axis_name="seed")
-        jax.debug.visualize_array_sharding(
-            jax.device_put(rng, jax.NamedSharding(mesh, PartitionSpec("seed")))
-        )
-
-    if data_parallel_devices > 1:
-        initial_state_fn = shard_map(
-            initial_state_fn,
-            mesh=mesh,
-            in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-            out_specs=PartitionSpec("seed"),
-            check_rep=False,
-        )
-        # todo: Should actually have a 2d initial state (seed, batch) instead of just (seed), no?
-        step_fn = shard_map(
-            step_fn,
-            mesh=mesh,
-            in_specs=(PartitionSpec("seed"), PartitionSpec()),
-            out_specs=(PartitionSpec("seed"), PartitionSpec()),
-            check_rep=False,
-        )
+    initial_state_fn = shard_map(
+        # Outer Vmap to get a function that can take the ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices]) inputs.
+        # input of shape ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices])
+        jax.vmap(
+            # inner Vmap over only the env_seed (to get the initial state for an rng and multiple env seeds)
+            # input of shape ([], [data_parallel_devices])
+            jax.vmap(algo.initial_state, in_axes=(None, 0)),
+            in_axes=(0, 0),
+        ),
+        # initial_state_fn,
+        mesh=mesh,
+        in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
+        out_specs=PartitionSpec("seed", "batch"),
+        # todo: Scan carry input and output got mismatched replication types [None, None, None, None, None, None, None] and [{'batch', 'seed'}, None, None, None, None, None, None]. in get_test_metrics.
+        check_rep=False,
+    )
+    step_fn = shard_map(
+        jax.vmap(algo.update_step, in_axes=(0, None)),
+        mesh=mesh,
+        in_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
+        out_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
+        # check_rep=False,
+    )
     if config.get("jit", False):
         _start = time.time()
-        initial_state_fn = jax.jit(initial_state_fn).lower(rng, env_seeds).compile()
+        initial_state_fn = jax.jit(initial_state_fn).lower(rngs, env_seeds).compile()
         step_fn = jax.jit(step_fn)
         logger.info(f"Took {time.time() - _start} to JIT the training functions.")
 
     logger.info("Creating initial state.")
+    t0 = time.time()
     # TODO: Have to double-check that each worker is gathering different data.
-    runner_state: RunnerState = initial_state_fn(rng, env_seeds)
-    jax.debug.visualize_array_sharding(runner_state.rng)
+    runner_state: RunnerState = initial_state_fn(rngs, env_seeds)
+    runner_state = jax.block_until_ready(runner_state)
+    print(f"Computing initial state took {time.time() - t0} seconds.")
+    # jax.debug.visualize_array_sharding(runner_state.rng)
 
     env_steps_per_update_step = algo.config.NUM_ENVS * algo.config.NUM_STEPS
     if data_parallel_devices > 1:
