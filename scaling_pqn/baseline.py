@@ -383,7 +383,8 @@ class Baseline:
             ),
             _rng,
         )
-        print(jax.typeof(step_state))
+        # todo: some error in sharding input/output here causes us to have to use check_rep=False
+        # in shard_map of initial_step.
         step_state, infos = jax.lax.scan(
             lambda expl_state_and_rng, _step_index: self._greedy_env_step(
                 expl_state_and_rng,

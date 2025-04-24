@@ -8,6 +8,8 @@
 #SBATCH --time=0-03:00:00
 #SBATCH --output=logs/%j/slurm-%j.out
 
+set -eof pipefail
+
 export JAX_TRACEBACK_FILTERING=off
 # Disable gpu mem pre-allocation so we can see how much we're using in wandb.
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
@@ -18,6 +20,8 @@ module load httpproxy/1.0
 
 # todo: prevent changes in $HOME from messing up pending jobs.
 git clone ~/repos/scaling_pqn /tmp/scaling_pqn
+echo "Checking out commit $GIT_COMMIT"
+ls /tmp/scaling_pqn
 cd /tmp/scaling_pqn
 git checkout $GIT_COMMIT
 
