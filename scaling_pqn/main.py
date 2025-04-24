@@ -175,7 +175,8 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     # todo: Is this right? Should we add one if we're resuming?
     current_update = runner_state.train_state.timesteps // env_steps_per_update_step
     assert isinstance(current_update, jax.Array)
-    current_update = int(current_update[0])
+    # NOTE: current_update is array of ints with all the same value.
+    current_update = int(current_update.flatten()[0].item())
     # todo: should we shard_map here instead of around `train`?
     # Perhaps we'd get the progress bar and wandb logging to work then, no?
 
