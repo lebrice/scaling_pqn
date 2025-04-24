@@ -383,9 +383,6 @@ class Baseline:
         network = self.network
 
         # INIT NETWORK AND OPTIMIZER
-        if rng.shape == (1,):
-            # shard_map does this.
-            rng = rng[0]
 
         # create_agent_fn = lambda rng: create_agent(
         rng, _rng = jax.random.split(rng)

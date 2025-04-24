@@ -16,7 +16,7 @@ from tensor_regression import TensorRegressionFixture
 
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Metrics, RunnerState
 from scaling_pqn.conftest import algo_config, config_name, flatten_dict, overrides
-from scaling_pqn.utils import register_dataclass
+from scaling_pqn.utils import get_mesh_axis_size, register_dataclass
 
 
 @register_dataclass
@@ -25,10 +25,13 @@ class FakeBaseline(Baseline):
     """Fake algorithms for testing purposes."""
 
     def initial_state(self, rng: Array, env_seed: chex.PRNGKey | None = None):
+        jax.debug.print("Fake initial_state with rng {} and env_seed {}", rng, env_seed)
         return super().initial_state(rng, env_seed)
 
     def get_test_metrics(self, train_state: CustomTrainState, rng: Array):
         rng_a, rng_b = jax.random.split(rng, 2)
+        jax.debug.print("Fake get_test_metrics at timestep {}", train_state.timesteps)
+
         return {
             "returned_episode": jnp.ones(1),
             "returned_episode_lengths": jax.random.randint(
@@ -45,17 +48,20 @@ class FakeBaseline(Baseline):
     def update_step(
         self, runner_state: RunnerState, _unused_update_index: Array
     ) -> tuple[RunnerState, Metrics]:
-        steps_per_iter = self.config.NUM_ENVS * self.config.NUM_STEPS
+        steps_per_iter = (
+            self.config.NUM_ENVS * self.config.NUM_STEPS * (get_mesh_axis_size("batch") or 1)
+        )
         runner_state = dataclasses.replace(
             runner_state,
             train_state=dataclasses.replace(
                 runner_state.train_state,
-                params=jax.tree.map(lambda v: v + 0.1, runner_state.train_state.params),
+                params=jax.tree.map(lambda v: v + 1, runner_state.train_state.params),
                 timesteps=runner_state.train_state.timesteps + steps_per_iter,
                 step=runner_state.train_state.step + 1,
             ),
         )
         metrics = runner_state.test_metrics
+        jax.debug.print("Fake update step {}", _unused_update_index)
         return runner_state, metrics
 
 

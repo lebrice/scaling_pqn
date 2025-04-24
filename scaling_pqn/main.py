@@ -8,6 +8,7 @@ import hydra
 import hydra_zen
 import jax
 import jax.experimental
+import jax.numpy as jnp
 import omegaconf
 import rich
 import rich.logging
@@ -90,13 +91,16 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     logger.info(f"Algo: {algo}")
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
-    rng = jax.random.key(config.SEED)
     _start = time.time()
 
-    # todo: make this other argument configurable:
     # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
-    data_parallel_devices = 1  # if doing data parallelism, controls # of gpus per seed.
-    if config.NUM_SEEDS == 1 and (n_devices := jax.device_count()) > 1:
+    data_parallel_devices = config.data_parallel_devices
+
+    if (
+        config.NUM_SEEDS == 1
+        and (n_devices := jax.device_count()) > 1
+        and data_parallel_devices == 1
+    ):
         logging.warning(
             f"NUM_SEEDS is set to 1, and there are {n_devices} devices available. "
             f"Turning on data parallelism. Consider setting NUM_SEEDS>1 to make the "
@@ -104,6 +108,10 @@ def main_loop(algo: Baseline, config: Config) -> Results:
             f"silence this warning."
         )
         data_parallel_devices = n_devices
+
+    env_steps_per_update_step = algo.config.NUM_ENVS * algo.config.NUM_STEPS
+    env_steps_per_update_step *= data_parallel_devices
+    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // env_steps_per_update_step
 
     # Could potentially enable doing a 2seeds X 2 gpus per seed (rectangular setup).
     mesh = jax.make_mesh(
@@ -121,13 +129,19 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
 
     # todo: support loading the initial state from a checkpoint.
+    # TODO: When loading the state from a checkpoint, make sure
+    # that the rngs are different within a single run's data parallel devices.
+
     # todo: wandb.init with multiple runs.
     # from scaling_pqn.wandb_logging import Runs, Run
 
-    # wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
-
-    rngs = jax.random.split(rng, config.NUM_SEEDS)
+    # rng = jax.random.key(config.SEED)
+    # rngs = jax.random.split(rng, config.NUM_SEEDS)
+    seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
+    rngs = jax.vmap(jax.random.key)(seeds)
     env_seeds = jax.vmap(jax.random.split, in_axes=(0, None))(rngs, data_parallel_devices)
+
+    # wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
 
     initial_state_fn = shard_map(
         # Outer Vmap to get a function that can take the ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices]) inputs.
@@ -168,11 +182,6 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     print(f"Computing initial state took {time.time() - t0} seconds.")
     # jax.debug.visualize_array_sharding(runner_state.rng)
 
-    env_steps_per_update_step = algo.config.NUM_ENVS * algo.config.NUM_STEPS
-    if data_parallel_devices > 1:
-        # Use psum to get the total value (could also just multiply by the value, but eh)
-        env_steps_per_update_step *= data_parallel_devices
-
     # todo: Is this right? Should we add one if we're resuming?
     current_update = runner_state.train_state.timesteps // env_steps_per_update_step
     assert isinstance(current_update, jax.Array)
@@ -186,7 +195,7 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     for step in tqdm.tqdm(
         range(current_update, total_iterations),
         initial=current_update,
-        total=algo.config.NUM_UPDATES,
+        total=total_iterations,
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
         unit_scale=env_steps_per_update_step,
         unit="Environment steps",

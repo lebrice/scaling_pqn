@@ -16,6 +16,12 @@ from scaling_pqn.utils import MappingMixin, register_dataclass
 class Config(MappingMixin):
     algo: AlgoConfig
 
+    data_parallel_devices: Static[int] = 1
+    """How many devices to use for data parallelism within a single run.
+
+    Each device gets different env_seed in initial_state.
+    """
+
     SEED: Static[int]
     NUM_SEEDS: Static[int]
 
@@ -25,6 +31,12 @@ class Config(MappingMixin):
     PROJECT: Static[str]
     ENTITY: Static[str]
     LOG_LEVEL: Static[int] = 2
+
+    jit: Static[bool] = False
+    """Whether to use JIT compilation for the initial_state and step functions.
+
+    Jitting can take as much as 10 minutes sometimes, so for quick debugging, set this to False.
+    """
 
     # ALG_NAME: Static[str]
     # WANDB_LOG_ALL_SEEDS: Static[bool]
