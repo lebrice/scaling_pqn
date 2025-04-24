@@ -12,8 +12,7 @@ from jax import Array
 from omegaconf import DictConfig
 from tensor_regression import TensorRegressionFixture
 
-from scaling_pqn.baseline import Baseline, CustomTrainState, Metrics, RunnerState
-from scaling_pqn.config import AlgoConfig
+from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Metrics, RunnerState
 from scaling_pqn.conftest import algo_config, config_name, flatten_dict, overrides
 from scaling_pqn.utils import register_dataclass
 

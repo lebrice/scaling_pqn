@@ -1,3 +1,16 @@
+# 2025-04-17
+
+Current state: Baseline works, and is easy to tweak and extend.
+
+- By default, uses all four GPUs for data parallelism is NUM_SEEDS=1.
+- Support for running multiple seeds at once isn't there yet. There are issues around checkpointing and wandb logging.
+
+TODOs:
+
+- Running multiple seeds at once with shard_map to make good use of the GPUs.
+- Checkpointing support
+- Logging to wandb
+
 # 2025-04-22
 
 ## Current state
@@ -15,7 +28,7 @@ Deadline: May 1st.
 
 - [ ] Baseline algo
     - [ ] logs to wandb
-    - [ ] Uses multiple GPUs (with basic data parallelism)
+    - [x] Uses multiple GPUs (with basic data parallelism)
 - [ ] Running multiple seeds with vmap, each seed being logged separately to wandb
 
 ### Nice-to-have
@@ -24,3 +37,8 @@ Deadline: May 1st.
 - [ ] Multi-node training with one seed
 
 Support for running multiple seeds at once isn't there yet. There are issues around checkpointing and wandb logging.
+
+# 2025-04-24
+
+- Debugging data parallelism with shard_map setup.
+-

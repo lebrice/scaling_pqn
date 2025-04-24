@@ -32,8 +32,8 @@ from jax.sharding import (
 )
 from omegaconf import OmegaConf
 
-from scaling_pqn.baseline import Baseline, Results, RunnerState
-from scaling_pqn.config import AlgoConfig, Config
+from scaling_pqn.baseline import AlgoConfig, Baseline, Results, RunnerState
+from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import get_mesh_axis_size
 
