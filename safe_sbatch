@@ -7,7 +7,7 @@ if [[ ! -z $git_status ]]; then
     exit 1
 fi;
 
-GIT_COMMIT=`git rev-parse HEAD`
+export GIT_COMMIT=`git rev-parse HEAD`
 # todo: pass the commit as part of the job arguments, so it can
 # be used to checkout the repo at that commit when running the job.
 exec sbatch "$@"
