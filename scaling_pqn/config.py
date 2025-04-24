@@ -1,17 +1,20 @@
 import dataclasses
+import typing
 from typing import Literal
 
 from hydra_zen.typing import PartialBuilds
 from xtils.jitpp import Static
 
-from scaling_pqn.baseline import Baseline
 from scaling_pqn.utils import MappingMixin, register_dataclass
+
+if typing.TYPE_CHECKING:
+    from scaling_pqn.baseline import Baseline
 
 
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Config(MappingMixin):
-    algo: PartialBuilds[type[Baseline]]
+    algo: PartialBuilds[type["Baseline"]]
 
     SEED: Static[int]
     NUM_SEEDS: Static[int]
