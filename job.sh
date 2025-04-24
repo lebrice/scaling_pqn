@@ -10,19 +10,30 @@
 
 set -eof pipefail
 
+
+# Prevents changes in the python files from messing up future jobs.
+repo="~/repos/scaling_pqn" # could also use the current directory.
+dest="$SLURM_TMPDIR/$(basename "$repo")"
+if [[ -n "$GIT_COMMIT" ]]; then
+    git clone "$repo" "$dest"
+    echo "Checking out commit $GIT_COMMIT"
+    cd "$dest"
+    git checkout $GIT_COMMIT
+elif [[ -n "$(git -C $repo status --porcelain)" ]]; then
+    echo "Warning: GIT_COMMIT is not set and the current repo at ~/repos/scaling_pqn has uncommitted changes."
+    echo "This may cause future jobs to fail or produce inconsistent results!"
+    echo "Consider using the 'safe_sbatch' script to submit jobs instead."
+else
+    echo "GIT_COMMIT environment variable is not set, but the repo state is clean. "
+    echo "If you modify the files in the repo, future jobs might fail or produce inconsistent results. "
+fi
+
 export JAX_TRACEBACK_FILTERING=off
 # Disable gpu mem pre-allocation so we can see how much we're using in wandb.
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
 # Note: could potentially affect jax.distributed.initialize (according
-#to the warning that appears when it is used).
-module load httpproxy/1.0
-
-# todo: prevent changes in $HOME from messing up pending jobs.
-git clone ~/repos/scaling_pqn /tmp/scaling_pqn
-echo "Checking out commit ${GIT_COMMIT:?'need a commit to use!'}"
-ls /tmp/scaling_pqn
-cd /tmp/scaling_pqn
-git checkout $GIT_COMMIT
+# to the warning that appears when it is used).
+# module load httpproxy/1.0
 
 srun uv run --offline --frozen "$@"
