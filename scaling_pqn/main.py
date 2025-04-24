@@ -1,11 +1,11 @@
 import dataclasses
 import logging
-import os
 import sys
 import time
 from pathlib import Path
 
 import hydra
+import hydra_zen
 import jax
 import jax.experimental
 import omegaconf
@@ -13,6 +13,7 @@ import rich
 import rich.logging
 import rich.syntax
 import tqdm
+import wandb
 import yaml
 from gymnax.environments.environment import (  # noqa
     Environment,
@@ -31,9 +32,8 @@ from jax.sharding import (
 )
 from omegaconf import OmegaConf
 
-import wandb
 from scaling_pqn.baseline import Baseline, Results, RunnerState
-from scaling_pqn.config import Config
+from scaling_pqn.config import AlgoConfig, Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import get_mesh_axis_size
 
@@ -57,12 +57,11 @@ def main(dict_config: omegaconf.DictConfig):
     _config_dict = OmegaConf.to_container(dict_config, resolve=True)
     assert isinstance(_config_dict, dict)
 
-    _config = hydra.utils.instantiate(_config_dict)
-    algo = _config["algo"]()
+    config: Config = hydra.utils.instantiate(_config_dict, _recursive_=False)
+    algo = hydra_zen.instantiate(config.algo)()
+
     # todo: move other options out of the `algo.config` config group.
     assert isinstance(algo, Baseline)
-    config = algo.config
-
     if jax.process_index() == 0:
         if SLURM_ENV:
             print("Distributed env:")
@@ -90,6 +89,7 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
     rng = jax.random.key(config.SEED)
+    _start = time.time()
 
     # todo: make this other argument configurable:
     # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
@@ -123,9 +123,6 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     # from scaling_pqn.wandb_logging import Runs, Run
 
     # wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
-
-    from jax.sharding import PartitionSpec as P, AxisType, set_mesh, get_abstract_mesh  # noqa
-    from jax.experimental.shard import reshard, auto_axes, explicit_axes  # noqa
 
     rngs = jax.random.split(rng, config.NUM_SEEDS)
     env_seeds = jax.vmap(jax.random.split, in_axes=(0, None))(rngs, data_parallel_devices)
@@ -179,7 +176,7 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     current_update = int(current_update.flatten()[0].item())
     # todo: should we shard_map here instead of around `train`?
     # Perhaps we'd get the progress bar and wandb logging to work then, no?
-
+    metrics = None
     for step in tqdm.tqdm(
         range(current_update, algo.config.NUM_UPDATES),
         initial=current_update,
@@ -214,51 +211,17 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     #     desc="Training...",
     # )
 
-    results = {"runner_state": runner_state, "metrics": metrics}
-
-    # train_fn = shard_map(
-    #     train_fn,
-    #     mesh=mesh,
-    #     in_specs=PartitionSpec("seed"),
-    #     out_specs=PartitionSpec("seed"),
-    #     check_rep=False,
-    # )
-    # jax.debug.visualize_array_sharding(
-    #     jax.device_put(rng, jax.NamedSharding(mesh, PartitionSpec("seed")))
-    # )
-
-    # Create a different RNG for each run
-
-    # train_fn = jax.jit(train_fn).lower(rng).compile()
-    # logger.info(f"Took {time.time() - t0} to JIT the train_fn.")
-
-    # results: Results = train_fn(rng)
-    # results = jax.block_until_ready(results)
-
     time_taken = time.time() - _start
     logger.info(f"Took {time_taken} seconds to complete.")
-    n_steps_done = results["runner_state"].train_state.timesteps
+    n_steps_done = runner_state.train_state.timesteps
     logger.info(
         f"{n_steps_done} env steps were done ({n_steps_done / time_taken} steps/s overall, including time to JIT.)"
     )
 
-    # logger.info(jax.tree.map(jnp.shape, outs["metrics"]))
-    # logger.info(outs["metrics"])
-
-    print(
-        *[
-            f"{k}: {v}"
-            for k, v in results["train_metrics"].items()
-            if not k.startswith("Achievements")
-        ],
-        sep="\n",
-    )
-
-    # mean_metrics = jax.lax.pmean(outs["metrics"], ("x", "y"))
-    # print(jax.tree.map(jnp.shape, mean_metrics))
-
     jax.distributed.shutdown()
-    return results
+    return Results(
+        runner_state=runner_state, train_metrics=metrics, test_metrics=runner_state.test_metrics
+    )
 
 
 def setup_logging(local_rank: int, num_processes: int, verbose: int):
@@ -289,17 +252,18 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
 def wandb_init(
     dist_env: SlurmDistributedEnv | None,
     config: Config,
+    algo_config: AlgoConfig,
     hydra_config: HydraConf,
     mesh: Mesh | AbstractMesh | None = None,
     data_parallel_devices: int = 1,
 ):
-    effective_num_envs = config.NUM_ENVS
+    effective_num_envs = algo_config.NUM_ENVS
     effective_num_envs *= data_parallel_devices
 
     if jax.host_id() != 0:  # todo: only log on the first node?
         return
     # steps per environment in each update
-    effective_batch_size = effective_num_envs * config.NUM_STEPS
+    effective_batch_size = effective_num_envs * algo_config.NUM_STEPS
     num_seeds = get_mesh_axis_size("seed", mesh=mesh) or 1
 
     print(f"Effective number of environments: {effective_num_envs}")
@@ -325,7 +289,7 @@ def wandb_init(
         group = None
 
     tags = [
-        config["ENV_NAME"].upper(),
+        algo_config["ENV_NAME"].upper(),
         f"jax_{jax.__version__}",
     ]
     if hydra_config.job.config_name:
@@ -341,8 +305,8 @@ def wandb_init(
         entity=config.ENTITY if config.ENTITY else None,
         project=config.PROJECT if config.PROJECT else None,
         # dir=save_dir,  # todo: not sure this is actually good to use.
-        mode=config.get("WANDB_MODE", "online" if "http_proxy" in os.environ else "offline"),
-        resume="allow",
+        mode=algo_config.WANDB_MODE,  # if "http_proxy" not in os.environ else "offline"),
+        resume="allow",  # TODO: Try the new "create_new" option.
         tags=tags,
         name=name,
         id=id,
@@ -350,7 +314,11 @@ def wandb_init(
         # mode=config["WANDB_MODE"],
         # todo: use a flattened config with '.' as separator.
         config=dict(
-            **{k: v for k, v in config.items() if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]},
+            **{
+                k: v
+                for k, v in algo_config.items()
+                if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]
+            },
             dist_env=dataclasses.asdict(dist_env) if dist_env else None,
             effective_num_envs=effective_num_envs,
             effective_batch_size=effective_batch_size,

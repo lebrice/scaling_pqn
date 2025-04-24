@@ -13,7 +13,7 @@ from omegaconf import DictConfig
 from tensor_regression import TensorRegressionFixture
 
 from scaling_pqn.baseline import Baseline, CustomTrainState, Metrics, RunnerState
-from scaling_pqn.config import Config
+from scaling_pqn.config import AlgoConfig
 from scaling_pqn.conftest import algo_config, config_name, flatten_dict, overrides
 from scaling_pqn.utils import register_dataclass
 
@@ -80,7 +80,7 @@ class TestBaseline:
             assert isinstance(config["algo"], functools.partial)
             algo = config["algo"]()
             assert isinstance(algo, Baseline)
-            assert isinstance(algo.config, Config)
+            assert isinstance(algo.config, AlgoConfig)
 
     @pytest.mark.parametrize("seed", [23])
     @pytest.mark.parametrize("jit", [True, False], ids=["jit", "no_jit"])

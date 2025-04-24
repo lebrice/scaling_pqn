@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import omegaconf
 import optax
+import wandb
 from flax.training.train_state import TrainState
 from gymnax.environments.environment import (  # noqa
     Environment,
@@ -30,8 +31,7 @@ from jax.sharding import (
 )
 from xtils.jitpp import Static
 
-import wandb
-from scaling_pqn.config import Config
+from scaling_pqn.config import AlgoConfig
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.utils import (
@@ -143,7 +143,7 @@ class Results(TypedDict):
     test_metrics: dict[str, jax.Array]
 
 
-def make_train(config: Config):
+def make_train(config: AlgoConfig):
     return Baseline.from_config(config).train
 
 
@@ -155,12 +155,12 @@ class Baseline:
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
     network: Static[RNNQNetwork]
-    config: Config
+    config: AlgoConfig
     eps_scheduler: Static[optax.Schedule]
     lr: Static[optax.ScalarOrSchedule]
 
     @classmethod
-    def from_config(cls, config: Config):
+    def from_config(cls, config: AlgoConfig):
         assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
             "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
         )
@@ -198,7 +198,7 @@ class Baseline:
 
     @classmethod
     def make_envs[TrainEnvParams: EnvParams, TestEnvParams: EnvParams](
-        cls, config: Config
+        cls, config: AlgoConfig
     ) -> tuple[
         Environment[EnvState, TrainEnvParams],
         TrainEnvParams,
@@ -233,7 +233,7 @@ class Baseline:
 
     @classmethod
     def make_network(
-        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: Config
+        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: AlgoConfig
     ):
         return RNNQNetwork(
             action_dim=env.action_space(env_params).n,

@@ -2,6 +2,7 @@ import dataclasses
 import os
 import typing
 from collections.abc import Callable
+from typing import Any, overload
 
 import chex
 import jax
@@ -184,3 +185,29 @@ def get_mesh_axis_size(axis_name: str, mesh: Mesh | AbstractMesh | None = None) 
     if axis_name not in mesh.axis_names:
         return None
     return mesh.axis_sizes[mesh.axis_names.index(axis_name)]
+
+
+class MappingMixin:
+    @overload
+    def get[T](self, key: str) -> Any: ...
+
+    @overload
+    def get[T](self, key: str, default: T) -> T: ...
+    def get[T](
+        self, key: str, default: T | dataclasses._MISSING_TYPE = dataclasses.MISSING
+    ) -> T | Any:
+        if default is dataclasses.MISSING:
+            return getattr(self, key)
+        return getattr(self, key, default)
+
+    def __getitem__(self, key: str):
+        return getattr(self, key)
+
+    def keys(self):
+        return dataclasses.asdict(self).keys()
+
+    def values(self):
+        return dataclasses.asdict(self).values()
+
+    def items(self):
+        return dataclasses.asdict(self).items()

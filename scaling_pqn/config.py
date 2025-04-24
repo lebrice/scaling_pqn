@@ -1,23 +1,41 @@
 import dataclasses
-from typing import Any, Literal, overload
+from typing import Literal
 
+from hydra_zen.typing import PartialBuilds
 from xtils.jitpp import Static
 
-from scaling_pqn.utils import register_dataclass
+from scaling_pqn.baseline import Baseline
+from scaling_pqn.utils import MappingMixin, register_dataclass
 
 
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class Config:
+class Config(MappingMixin):
+    algo: PartialBuilds[type[Baseline]]
+
     SEED: Static[int]
     NUM_SEEDS: Static[int]
+    ENTITY: Static[str]
+
+    SAVE_PATH: Static[str]
+    PROJECT: Static[str]
+
+    # ALG_NAME: Static[str]
+    # WANDB_LOG_ALL_SEEDS: Static[bool]
+
+
+@register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AlgoConfig(MappingMixin):
     TOTAL_TIMESTEPS: Static[int]
     NUM_STEPS: Static[int]
     NUM_ENVS: Static[int]
     TOTAL_TIMESTEPS_DECAY: Static[int]
     NUM_MINIBATCHES: Static[int]
     NUM_EPOCHS: Static[int]
+    # todo: should it be outside the algo config?
     ENV_NAME: Static[str]
+
     EPS_START: float
     EPS_FINISH: float
     EPS_DECAY: Static[float]
@@ -30,12 +48,7 @@ class Config:
     MAX_GRAD_NORM: float
     LAMBDA: float
     GAMMA: float
-    ENTITY: Static[str]
-    PROJECT: Static[str]
     WANDB_MODE: Static[Literal["disabled", "online", "offline"]]
-    ALG_NAME: Static[str]
-    SAVE_PATH: Static[str]
-    WANDB_LOG_ALL_SEEDS: Static[bool]
 
     # Fields specificic to this file (compared to pqn_gymnax)
     USE_OPTIMISTIC_RESETS: Static[bool]
@@ -69,27 +82,3 @@ class Config:
     @property
     def NUM_UPDATES_DECAY(self) -> int:
         return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
-
-    @overload
-    def get[T](self, key: str) -> Any: ...
-
-    @overload
-    def get[T](self, key: str, default: T) -> T: ...
-    def get[T](
-        self, key: str, default: T | dataclasses._MISSING_TYPE = dataclasses.MISSING
-    ) -> T | Any:
-        if default is dataclasses.MISSING:
-            return getattr(self, key)
-        return getattr(self, key, default)
-
-    def __getitem__(self, key: str):
-        return getattr(self, key)
-
-    def keys(self):
-        return dataclasses.asdict(self).keys()
-
-    def values(self):
-        return dataclasses.asdict(self).values()
-
-    def items(self):
-        return dataclasses.asdict(self).items()
