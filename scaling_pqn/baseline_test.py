@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import time
 
+import chex
 import hydra
 import hydra_zen
 import jax
@@ -23,15 +24,15 @@ from scaling_pqn.utils import register_dataclass
 class FakeBaseline(Baseline):
     """Fake algorithms for testing purposes."""
 
-    def initial_state(self, rng: Array):
-        return super().initial_state(rng)
+    def initial_state(self, rng: Array, env_seed: chex.PRNGKey | None = None):
+        return super().initial_state(rng, env_seed)
 
     def get_test_metrics(self, train_state: CustomTrainState, rng: Array):
         rng_a, rng_b = jax.random.split(rng, 2)
         return {
             "returned_episode": jnp.ones(1),
             "returned_episode_lengths": jax.random.randint(
-                rng_b,
+                rng_a,
                 shape=(self.config.TEST_NUM_ENVS,),
                 minval=1,
                 maxval=self.config.TEST_NUM_STEPS,
@@ -58,6 +59,7 @@ class FakeBaseline(Baseline):
         return runner_state, metrics
 
 
+# todo: really weird to have the config point to the algo and the algo to the config.
 @register_dataclass
 @hydra_zen.hydrated_dataclass(target=FakeBaseline.from_config, frozen=True, kw_only=True)
 class FakeBaselineConfig(AlgoConfig): ...

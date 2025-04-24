@@ -3,6 +3,7 @@ import dataclasses
 import logging
 import os
 import sys
+import typing
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -239,13 +240,13 @@ class Baseline:
     ):
         if config is None:
             # get the type of config class to use from the class annotations.
-            config_class = eval(cls.__annotations__["config"])
+            config_class = typing.get_type_hints(cls)["config"]
             config = config_class(**kwargs)
         elif kwargs:
             config = dataclasses.replace(config, **kwargs)
         assert isinstance(config, AlgoConfig)
 
-        # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY // (config.NUM_ENVS * config.NUM_STEPS))
+        # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY) // (config.NUM_ENVS * config.NUM_STEPS)
 
         assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
             "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
@@ -631,7 +632,7 @@ class Baseline:
         self,
         runner_state: RunnerState,
         _unused_update_index: jax.Array,
-    ) -> tuple[RunnerState, Metrics]:
+    ) -> tuple[RunnerState, dict[str, jax.Array] | Metrics]:
         """Performs one round of gathering data followed by multiple epochs of training with that
         data.
 
@@ -714,48 +715,6 @@ class Baseline:
                 operand=None,
             )
             # metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
-
-        # report on wandb if required
-        if config.WANDB_MODE != "disabled":
-            jax.experimental.io_callback(
-                wandb.log,
-                (),
-                train_metrics,
-                step=runner_state.train_state.timesteps,
-                # sharding=SingleDeviceSharding(jax.devices()[0]),
-            )
-            if test_metrics is not None:
-                jax.experimental.io_callback(
-                    wandb.log,
-                    (),
-                    {f"test/{k}": v for k, v in test_metrics.items()},
-                    step=runner_state.train_state.timesteps,
-                    # sharding=SingleDeviceSharding(jax.devices()[0]),
-                )
-
-            # jax.experimental.io_callback(
-            #     wandb.log, (), train_metrics, step=runner_state.train_state.timesteps
-            # )
-
-            # jax.experimental.io_callback(
-            #     wandb.log,
-            #     (),
-            #     {"env_steps_per_second": env_steps_per_second},
-            #     step=runner_state.train_state.timesteps,
-            #     # todo: use the sharding argument to only run this callback on the first task somehow?
-            #     # sharding=...,
-            # )
-            # def callback(metrics: dict[str, Any]):
-            #     if not config.LOG_ACHIEVEMENTS:
-            #         # remove achievement metrics if not logging them
-            #         metrics = {k: v for k, v in metrics.items() if "achievement" not in k.lower()}
-            #     # if config.WANDB_LOG_ALL_SEEDS:
-            #     #     metrics.update({f"rng{int(original_rng)}/{k}": v for k, v in metrics.items()})
-            #     wandb.log(dict(metrics), step=runner_state.train_state.timesteps)
-
-            # jax.debug.callback(callback, train_metrics)
-            # if test_metrics is not None:
-            #     jax.debug.callback(callback, {f"test/{k}": v for k, v in test_metrics.items()})
 
         runner_state = RunnerState(
             train_state=train_state,
