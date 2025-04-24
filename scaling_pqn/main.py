@@ -178,11 +178,13 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     assert isinstance(current_update, jax.Array)
     # NOTE: current_update is array of ints with all the same value.
     current_update = int(current_update.flatten()[0].item())
+
     # todo: should we shard_map here instead of around `train`?
     # Perhaps we'd get the progress bar and wandb logging to work then, no?
     metrics = None
+    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // env_steps_per_update_step
     for step in tqdm.tqdm(
-        range(current_update, algo.config.NUM_UPDATES),
+        range(current_update, total_iterations),
         initial=current_update,
         total=algo.config.NUM_UPDATES,
         disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
