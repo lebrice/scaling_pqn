@@ -24,8 +24,8 @@ def step(
     actor: jax.Array,
     env: jax.Array,
 ):
-    if actor.shape == (1,):
-        actor = actor[0]
+    # if actor.shape == (1,):
+    #     actor = actor[0]
     assert actor.shape == env.shape == (), (actor.shape, env.shape)
     return 100 * actor + env
 

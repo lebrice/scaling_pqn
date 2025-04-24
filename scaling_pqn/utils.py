@@ -48,13 +48,30 @@ def register_dataclass[T](dataclass_type: type[T]) -> type[T]:
         raise TypeError(
             f"{dataclass_type} is not a dataclass. Make sure to use this above the `dataclasses.dataclass` decorator or on a dataclass."
         )
-    annotations = typing.get_type_hints(dataclass_type, include_extras=True)
-    static_fields: list[str] = [
-        field_name
-        for field_name, field_type in annotations.items()
-        if is_annotated_static(field_type)
-    ]
-    data_fields = [k for k in annotations if k not in static_fields]
+    dc_fields = {f.name: f for f in dataclasses.fields(dataclass_type)}
+
+    annotations: dict[str, type] | None = None
+    static_fields: list[str] = []
+    data_fields: list[str] = []
+    for field in dc_fields.values():
+        if not field.init:
+            continue  # neither data nor meta field
+        if field.metadata.get("static", False):
+            static_fields.append(field.name)
+            continue
+
+        field_type = field.type
+        if isinstance(field_type, str):
+            if annotations is None:
+                # Do this lazily because it can cause issues with typing-only imports and such.
+                annotations = typing.get_type_hints(dataclass_type, include_extras=True)
+            field_type = annotations[field.name]
+
+        if is_annotated_static(field_type):
+            static_fields.append(field.name)
+        else:
+            data_fields.append(field.name)
+
     return jax.tree_util.register_dataclass(
         dataclass_type, meta_fields=static_fields, data_fields=data_fields
     )

@@ -41,4 +41,4 @@ Support for running multiple seeds at once isn't there yet. There are issues aro
 # 2025-04-24
 
 - Debugging data parallelism with shard_map setup.
--
+- Restructure the config group to make more sense and reduce redundant jitting time due to static fields in algo config

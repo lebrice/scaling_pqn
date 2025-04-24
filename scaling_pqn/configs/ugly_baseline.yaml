@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=.schemas/configs_ugly_baseline_schema.json
 # experiment params
 NUM_SEEDS: 1
 SEED: 0
@@ -14,7 +15,7 @@ PROJECT: ""
 SAVE_PATH: "./models"
 
 alg:
-  WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separetely
+  WANDB_LOG_ALL_SEEDS: False # will log all the vmapped seeds separately
   ALG_NAME: "pqn_rnn"
   TOTAL_TIMESTEPS: 1e9
   TOTAL_TIMESTEPS_DECAY: 1e9 # will be used for decay functions, in case you want to test for less timesteps and keep decays same

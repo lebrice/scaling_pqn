@@ -1,6 +1,16 @@
+# yaml-language-server: $schema=.schemas/configs_config_schema.json
 defaults:
   - algo: baseline
   - _self_
+_target_: scaling_pqn.config.Config
+
+SEED: 0
+NUM_SEEDS: 1
+
+SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
+WANDB_MODE: "disabled" # set to online or offline to activate wandb
+ENTITY: ""
+PROJECT: ""
 
 hydra:
   run:

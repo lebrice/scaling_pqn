@@ -1,7 +1,5 @@
+# yaml-language-server: $schema=../.schemas/algo_fake_baseline_schema.json
 defaults:
   - baseline
   - _self_
-_target_: scaling_pqn.baseline_test.FakeBaseline.from_config
-_partial_: true
-config:
-  _target_: scaling_pqn.config.Config
+_target_: scaling_pqn.baseline_test.FakeBaselineConfig

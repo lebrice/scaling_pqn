@@ -3,6 +3,7 @@ import functools
 import time
 
 import hydra
+import hydra_zen
 import jax
 import jax.numpy as jnp
 import pytest
@@ -55,6 +56,11 @@ class FakeBaseline(Baseline):
         )
         metrics = runner_state.test_metrics
         return runner_state, metrics
+
+
+@register_dataclass
+@hydra_zen.hydrated_dataclass(target=FakeBaseline.from_config, frozen=True, kw_only=True)
+class FakeBaselineConfig(AlgoConfig): ...
 
 
 @pytest.mark.parametrize(config_name.__name__, ["config"], indirect=True)

@@ -29,6 +29,7 @@ from gymnax.environments.environment import (  # noqa
 from jax.sharding import (
     set_mesh,  # noqa
 )
+from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
@@ -62,66 +63,6 @@ omegaconf.OmegaConf.register_new_resolver("max", max)
 
 type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
 type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
-
-
-@register_dataclass
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class AlgoConfig(MappingMixin):
-    TOTAL_TIMESTEPS: Static[int]
-    NUM_STEPS: Static[int]
-    NUM_ENVS: Static[int]
-    TOTAL_TIMESTEPS_DECAY: Static[int]
-    NUM_MINIBATCHES: Static[int]
-    NUM_EPOCHS: Static[int]
-    # todo: should it be outside the algo config?
-    ENV_NAME: Static[str]
-
-    EPS_START: float
-    EPS_FINISH: float
-    EPS_DECAY: Static[float]
-    EPS_TEST: float
-    LR: float
-    NORM_TYPE: Static[Literal["layer_norm", "batch_norm"] | None]
-    NORM_INPUT: bool
-    TEST_NUM_ENVS: Static[int]
-    TEST_INTERVAL: float
-    MAX_GRAD_NORM: float
-    LAMBDA: float
-    GAMMA: float
-    WANDB_MODE: Static[Literal["disabled", "online", "offline"]]
-
-    # Fields specificic to this file (compared to pqn_gymnax)
-    USE_OPTIMISTIC_RESETS: Static[bool]
-    MEMORY_WINDOW: Static[int]
-
-    OPTIMISTIC_RESET_RATIO: int
-    TEST_NUM_STEPS: int
-
-    REW_SCALE: float = 1.0
-    # network options:
-    HIDDEN_SIZE: int = 128
-    NUM_LAYERS: int = 2
-    NUM_RNN_LAYERS: int = 1
-    NORM_INPUT: bool = False
-    ADD_LAST_ACTION: bool = False
-
-    LR_LINEAR_DECAY: Static[bool] = False
-    LOG_ACHIEVEMENTS: Static[bool] = False
-    TEST_DURING_TRAINING: Static[bool] = False
-
-    def __post_init__(self):
-        assert (self.NUM_STEPS * self.NUM_ENVS) % self.NUM_MINIBATCHES == 0, (
-            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
-        )
-
-    @property
-    def NUM_UPDATES(self) -> int:
-        # NOTE: slightly different from the original that does a // b // c
-        return int(self.TOTAL_TIMESTEPS // (self.NUM_ENVS * self.NUM_STEPS))
-
-    @property
-    def NUM_UPDATES_DECAY(self) -> int:
-        return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
 
 
 @register_dataclass
@@ -201,12 +142,77 @@ class RunnerState:
 
 class Results(TypedDict):
     runner_state: RunnerState
-    train_metrics: dict[str, jax.Array]
-    test_metrics: dict[str, jax.Array]
+    train_metrics: Metrics | dict[str, jax.Array]
+    # test_metrics: dict[str, jax.Array]
 
 
-def make_train(config: AlgoConfig):
-    return Baseline.from_config(config).train
+# def make_train(config: "AlgoConfig") -> Callable[[chex.PRNGKey, RunnerState | None], Results]:
+#     return Baseline.from_config(config).train
+
+
+@register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AlgoConfig(MappingMixin):
+    _target_: Static[str] = dataclasses.field(
+        default="scaling_pqn.baseline.Baseline.from_config", init=False
+    )
+
+    TOTAL_TIMESTEPS: Static[PositiveInt | PositiveFloat]
+    """BOB."""
+
+    NUM_STEPS: Static[int]
+    NUM_ENVS: Static[int]
+    TOTAL_TIMESTEPS_DECAY: Static[PositiveInt | PositiveFloat]
+    NUM_MINIBATCHES: Static[int]
+    NUM_EPOCHS: Static[int]
+    # todo: should it be outside the algo config?
+    ENV_NAME: Static[str]
+
+    EPS_START: float
+    EPS_FINISH: float
+    EPS_DECAY: Static[float]
+    EPS_TEST: float
+    LR: float
+    NORM_TYPE: Static[Literal["layer_norm", "batch_norm"] | None]
+    NORM_INPUT: bool
+    TEST_NUM_ENVS: Static[int]
+    TEST_INTERVAL: float
+    MAX_GRAD_NORM: float
+    LAMBDA: float
+    GAMMA: float
+
+    # Fields specificic to this file (compared to pqn_gymnax)
+    USE_OPTIMISTIC_RESETS: Static[bool]
+    MEMORY_WINDOW: Static[int]
+
+    OPTIMISTIC_RESET_RATIO: int
+    TEST_NUM_STEPS: int
+
+    REW_SCALE: float = 1.0
+    # network options:
+    HIDDEN_SIZE: int = 128
+    NUM_LAYERS: int = 2
+    NUM_RNN_LAYERS: int = 1
+    NORM_INPUT: bool = False
+    ADD_LAST_ACTION: bool = False
+
+    LR_LINEAR_DECAY: Static[bool] = False
+    LOG_ACHIEVEMENTS: Static[bool] = False
+    TEST_DURING_TRAINING: Static[bool] = False
+
+    def __post_init__(self):
+        assert (self.NUM_STEPS * self.NUM_ENVS) % self.NUM_MINIBATCHES == 0, (
+            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+        )
+
+    @property
+    def NUM_UPDATES(self) -> int:
+        # NOTE: slightly different from the original that does a // b // c
+        return int(self.TOTAL_TIMESTEPS // (self.NUM_ENVS * self.NUM_STEPS))
+
+    @property
+    def NUM_UPDATES_DECAY(self) -> int:
+        return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
 
 
 @register_dataclass
@@ -217,12 +223,16 @@ class Baseline:
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
     network: Static[RNNQNetwork]
-    config: AlgoConfig
+    config: "AlgoConfig"
     eps_scheduler: Static[optax.Schedule]
     lr: Static[optax.ScalarOrSchedule]
 
     @classmethod
-    def from_config(cls, config: AlgoConfig):
+    def from_config(cls, config: "AlgoConfig | None" = None, **kwargs):
+        if config is None:
+            config = eval(cls.__annotations__["config"])(**kwargs)
+        elif kwargs:
+            config = dataclasses.replace(config, **kwargs)
         assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
             "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
         )
@@ -260,7 +270,7 @@ class Baseline:
 
     @classmethod
     def make_envs[TrainEnvParams: EnvParams, TestEnvParams: EnvParams](
-        cls, config: AlgoConfig
+        cls, config: "AlgoConfig"
     ) -> tuple[
         Environment[EnvState, TrainEnvParams],
         TrainEnvParams,
@@ -295,7 +305,7 @@ class Baseline:
 
     @classmethod
     def make_network(
-        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: AlgoConfig
+        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: "AlgoConfig"
     ):
         return RNNQNetwork(
             action_dim=env.action_space(env_params).n,
@@ -319,7 +329,9 @@ class Baseline:
         # jax.debug.visualize_array_sharding(
         #     jax.device_put(rng, jax.NamedSharding(mesh, PartitionSpec("seed")))
         # )
-        runner_state = self.initial_state(rng) if runner_state is None else runner_state
+        runner_state = (
+            self.initial_state(rng, env_seed=rng) if runner_state is None else runner_state
+        )
 
         env_steps_per_update_step = self.config.NUM_ENVS * self.config.NUM_STEPS
         if get_mesh_axis_size("batch"):
@@ -343,9 +355,12 @@ class Baseline:
             desc="Training...",
         )
 
-        return {"runner_state": runner_state, "metrics": metrics}
+        return Results(runner_state=runner_state, metrics=metrics)
 
-    def initial_state(self, rng: chex.PRNGKey, env_seed: chex.PRNGKey):
+    def initial_state(self, rng: chex.PRNGKey, env_seed: chex.PRNGKey | None = None):
+        if env_seed is None:
+            env_seed = jax.random.fold_in(rng, 1)
+
         config = self.config
         env = self.env
         env_params = self.env_params

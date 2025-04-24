@@ -15,21 +15,10 @@ import rich.syntax
 import tqdm
 import wandb
 import yaml
-from gymnax.environments.environment import (  # noqa
-    Environment,
-    EnvParams,
-    EnvState,
-    TEnvParams,
-    TEnvState,
-)
 from hydra.conf import HydraConf
+from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
-from jax.sharding import (
-    AbstractMesh,
-    Mesh,
-    PartitionSpec,
-    set_mesh,  # noqa  # noqa
-)
+from jax.sharding import AbstractMesh, Mesh, PartitionSpec
 from omegaconf import OmegaConf
 
 from scaling_pqn.baseline import AlgoConfig, Baseline, Results, RunnerState
@@ -40,6 +29,16 @@ from scaling_pqn.utils import get_mesh_axis_size
 logger = logging.getLogger(__name__)
 
 SLURM_ENV = SlurmDistributedEnv.current()
+
+# todo: Creates a .vscode folder with a settings.json file in it, even though there is a .vscode folder just one level up!
+# todo: There's also a bug with the modification of the .gitignore file. Appends weirdly to it.
+auto_schema_plugin.config = auto_schema_plugin.AutoSchemaPluginConfig(
+    add_headers=True,  # temporary workaround for the bad vscode settings.json file location bug.
+    schemas_dir=Path(__file__).parent / "configs" / ".schemas",
+    quiet=False,
+    verbose=True,
+    # repo_root=Path(__file__).parent.parent, # todo: Add this or a param to control the vscode settings.json file location.
+)
 
 
 @hydra.main(version_base=None, config_path="./configs", config_name="config")
@@ -57,9 +56,9 @@ def main(dict_config: omegaconf.DictConfig):
     _config_dict = OmegaConf.to_container(dict_config, resolve=True)
     assert isinstance(_config_dict, dict)
 
-    config: Config = hydra.utils.instantiate(_config_dict, _recursive_=False)
-    algo = hydra_zen.instantiate(config.algo)()
-
+    config: Config = hydra_zen.instantiate(_config_dict)
+    print(config.algo)
+    algo = hydra_zen.instantiate(config.algo)
     # todo: move other options out of the `algo.config` config group.
     assert isinstance(algo, Baseline)
     if jax.process_index() == 0:
@@ -69,7 +68,10 @@ def main(dict_config: omegaconf.DictConfig):
         print("Config:")
         rich.print(rich.syntax.Syntax(yaml.dump(_config_dict), lexer="yaml"))
 
-    return main_loop(algo, config)
+    results = main_loop(algo, config)
+    jax.distributed.shutdown()
+    # todo: return a metric for HPO plugins to work with? What about when using vmap?
+    return results
 
 
 def main_loop(algo: Baseline, config: Config) -> Results:
@@ -193,9 +195,8 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         print(f"Step {step} took {time_taken} seconds.")
         if jax.process_index() == 0:
             print(f"Metrics: {metrics['returned_episode_returns']}")
-
         # todo: Only log from the first GPU in each data-parallel group.
-        wandb.log(metrics, step=step)
+        # wandb.log(metrics, step=step)
 
     # runner_state, metrics = scan_with_progress(
     #     iteration,
@@ -211,16 +212,18 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     #     desc="Training...",
     # )
 
+    # at least some training should happen, right? (when reloading maybe that's not true?)
+    assert metrics is not None
+
     time_taken = time.time() - _start
     logger.info(f"Took {time_taken} seconds to complete.")
     n_steps_done = runner_state.train_state.timesteps
     logger.info(
         f"{n_steps_done} env steps were done ({n_steps_done / time_taken} steps/s overall, including time to JIT.)"
     )
-
-    jax.distributed.shutdown()
     return Results(
-        runner_state=runner_state, train_metrics=metrics, test_metrics=runner_state.test_metrics
+        runner_state=runner_state,
+        train_metrics=metrics,
     )
 
 
