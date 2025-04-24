@@ -47,6 +47,16 @@ def main(dict_config: omegaconf.DictConfig):
     log_level = dict_config.get("LOG_LEVEL", 2)
     if SLURM_ENV and SLURM_ENV.num_tasks > 1:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
+        # If we didn't use srun and used more than one task per node
+        # (e.g. one task per GPU, we would use this):
+        # task_gpus = list(
+        #     range(
+        #         dist_env.local_rank * dist_env.gpus_per_task,
+        #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
+        #     )
+        # )
+        # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
+        # doesn't quite work in Jax.
         task_gpus = list(range(SLURM_ENV.gpus_per_task))
         jax.distributed.initialize(local_device_ids=task_gpus)
     else:
@@ -75,19 +85,9 @@ def main(dict_config: omegaconf.DictConfig):
 
 
 def main_loop(algo: Baseline, config: Config) -> Results:
-    # If we didn't use srun and used more than one task per node
-    # (e.g. one task per GPU, we would use this):
-    # task_gpus = list(
-    #     range(
-    #         dist_env.local_rank * dist_env.gpus_per_task,
-    #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
-    #     )
-    # )
-    # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
-    # doesn't quite work in Jax.
     print("Starting.")
-    logger.info(f"Algo: {algo}")
     logger.info(f"Config: {config}")
+    logger.info(f"Algo: {algo}")
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
     rng = jax.random.key(config.SEED)
@@ -145,12 +145,14 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         # todo: Scan carry input and output got mismatched replication types [None, None, None, None, None, None, None] and [{'batch', 'seed'}, None, None, None, None, None, None]. in get_test_metrics.
         check_rep=False,
     )
+    # Exception: Scan carry input and output got mismatched replication types [None, None, None, None, None, None, None] and [{'batch', 'seed'}, None, None, None, None, None, None]
+    # in update_step where we do test_metrics = runner_state.test_metrics
     step_fn = shard_map(
-        jax.vmap(algo.update_step, in_axes=(0, None)),
+        jax.vmap(jax.vmap(algo.update_step, in_axes=(0, None)), in_axes=(0, None)),
         mesh=mesh,
         in_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
         out_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
-        # check_rep=False,
+        check_rep=False,
     )
     if config.get("jit", False):
         _start = time.time()

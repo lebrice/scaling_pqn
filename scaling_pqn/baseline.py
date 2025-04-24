@@ -162,11 +162,13 @@ class AlgoConfig(MappingMixin):
 
     NUM_STEPS: Static[int]
     NUM_ENVS: Static[int]
-    TOTAL_TIMESTEPS_DECAY: Static[PositiveInt | PositiveFloat]
     NUM_MINIBATCHES: Static[int]
     NUM_EPOCHS: Static[int]
     # todo: should it be outside the algo config?
     ENV_NAME: Static[str]
+
+    TOTAL_TIMESTEPS_DECAY: Static[PositiveInt | PositiveFloat]
+    """Total number of timesteps used for decay functions."""
 
     EPS_START: float
     EPS_FINISH: float
@@ -223,16 +225,28 @@ class Baseline:
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
     network: Static[RNNQNetwork]
-    config: "AlgoConfig"
     eps_scheduler: Static[optax.Schedule]
     lr: Static[optax.ScalarOrSchedule]
+    config: "AlgoConfig"
 
     @classmethod
-    def from_config(cls, config: "AlgoConfig | None" = None, **kwargs):
+    def from_config(
+        cls,
+        config: "AlgoConfig | None" = None,
+        # *,
+        # TOTAL_TIMESTEPS_DECAY: int,
+        **kwargs,
+    ):
         if config is None:
-            config = eval(cls.__annotations__["config"])(**kwargs)
+            # get the type of config class to use from the class annotations.
+            config_class = eval(cls.__annotations__["config"])
+            config = config_class(**kwargs)
         elif kwargs:
             config = dataclasses.replace(config, **kwargs)
+        assert isinstance(config, AlgoConfig)
+
+        # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY // (config.NUM_ENVS * config.NUM_STEPS))
+
         assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
             "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
         )
@@ -240,9 +254,9 @@ class Baseline:
         network = cls.make_network(env, env_params, config)
 
         eps_scheduler = optax.linear_schedule(
-            config.EPS_START,
-            config.EPS_FINISH,
-            int(config.EPS_DECAY * config.NUM_UPDATES_DECAY),
+            init_value=config.EPS_START,
+            end_value=config.EPS_FINISH,
+            transition_steps=int(config.NUM_UPDATES_DECAY * config.EPS_DECAY),
         )
 
         lr = (
@@ -623,7 +637,7 @@ class Baseline:
 
         This is the body of the "for loop" that is done in `train`.
         """
-        jax.debug.print("Update step {}", _unused_update_index)
+        # jax.debug.print("Update step {}", _unused_update_index)
         config = self.config
 
         # train_state, memory_transitions, expl_state, test_metrics, rng = runner_state

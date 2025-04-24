@@ -1,5 +1,6 @@
 # yaml-language-server: $schema=.schemas/configs_ugly_baseline_schema.json
-# experiment params
+# Config that just imports and calls the absurdly nested original implementation of PQN-rnn-craftax.
+
 NUM_SEEDS: 1
 SEED: 0
 

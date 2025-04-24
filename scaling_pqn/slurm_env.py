@@ -56,6 +56,8 @@ class SlurmDistributedEnv:
         default_factory=lambda: (
             get_gpus_per_task(os.environ["SLURM_TRES_PER_TASK"])
             if "SLURM_TRES_PER_TASK" in os.environ
+            # TODO: Actually divide the gpus from the --gres=gpu:h100:4 flag by the number of tasks per node instead
+            # reverting to just SLURM_GPUS_ON_NODE (which would be wrong! in that case!)
             else int(os.environ["SLURM_GPUS_ON_NODE"])
         )
     )
