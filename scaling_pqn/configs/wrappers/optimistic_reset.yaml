@@ -1,6 +1,6 @@
-# yaml-language-server: $schema=../../.schemas/wrappers_optimistic_reset_schema.json
+# yaml-language-server: $schema=../.schemas/wrappers_optimistic_reset_schema.json
 optimistic_reset:
   _target_: scaling_pqn.craftax_wrappers.OptimisticResetVecEnvWrapper
   _partial_: true
-  num_envs: 1024
+  num_envs: ${oc.select:algo.NUM_ENVS,1024}
   reset_ratio: 16

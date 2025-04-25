@@ -9,9 +9,11 @@ defaults:
   - wrappers@test_wrappers:
       - log_wrapper
       - optimistic_reset
-  - network: rnn
-
 _target_: scaling_pqn.config.Config
+
+test_wrappers:
+  optimistic_reset:
+    num_envs: 512
 
 SEED: 0
 NUM_SEEDS: 1

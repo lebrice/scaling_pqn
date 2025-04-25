@@ -2,6 +2,7 @@ import dataclasses
 import os
 import typing
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, overload
 
 import chex
@@ -13,6 +14,8 @@ from jax_tqdm import scan_tqdm
 from omegaconf import DictConfig
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static, is_annotated_static
+
+SCRATCH = Path(os.environ["SCRATCH"]) if "SCRATCH" in os.environ else None
 
 
 @typing.dataclass_transform(frozen_default=True, kw_only_default=True)

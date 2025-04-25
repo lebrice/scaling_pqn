@@ -1,7 +1,7 @@
 import dataclasses
+import functools
 from ast import TypeVar
-from collections.abc import Callable
-from typing import Literal, Protocol
+from typing import Literal
 
 import flax
 import flax.struct
@@ -12,7 +12,8 @@ from gymnax.environments.environment import Environment, EnvParams
 from jaxtyping import PyTree
 from xtils.jitpp import Static
 
-from scaling_pqn.baseline import AlgoConfig
+from scaling_pqn.baseline import Baseline
+from scaling_pqn.craftax_wrappers import Wrapper
 from scaling_pqn.utils import MappingMixin, register_dataclass
 
 # todo: maybe use pydantic?
@@ -26,23 +27,19 @@ type NetworkOutput = flax.struct.PyTreeNode
 Obs = TypeVar("Obs", bound=PyTree[jax.Array], covariant=True)
 
 
-class Network[NetworkOutput, Obs: jax.Array, Action: jax.Array](Protocol):
-    def __call__[TEnvState: EnvState](
-        self,
-        env: Environment[TEnvState, EnvParams],
-        env_state: TEnvState,
-        obs: Obs,
-        previous_h: NetworkOutput,
-    ) -> tuple[Action, NetworkOutput]:
-        """Given the environment state and the network output, return the next network output."""
-        raise NotImplementedError
-
-
 # TODO: this doesn't actually have to be registered or have static annotation, every field will be static.
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Config(MappingMixin):
-    algo: AlgoConfig
+    train_env: Environment[EnvState, EnvParams]
+    train_env_params: EnvParams | None = None
+    train_wrappers: dict[str, functools.partial[Wrapper]]
+
+    test_env: Environment[EnvState, EnvParams]
+    test_env_params: EnvParams | None = None
+    test_wrappers: dict[str, functools.partial[Wrapper]]
+
+    algo: functools.partial[Baseline]
 
     data_parallel_devices: Static[int] = 1
     """How many devices to use for data parallelism within a single run.
@@ -58,6 +55,7 @@ class Config(MappingMixin):
     WANDB_MODE: Static[Literal["disabled", "online", "offline"]]
     PROJECT: Static[str]
     ENTITY: Static[str]
+
     LOG_LEVEL: Static[int] = 2
 
     jit: Static[bool] = False
@@ -66,15 +64,6 @@ class Config(MappingMixin):
     Jitting can take as much as 10 minutes sometimes, so for quick debugging, set this to False.
     """
 
-    train_env: HydraConfigFor[Environment]
-    train_wrappers: dict[str, Callable[[Environment], Environment]]
 
-    test_env: HydraConfigFor[Environment]
-    test_wrappers: dict[str, hydra_zen.typing.PartialBuilds[Callable[[Environment], Environment]]]
-
-    # todo: Refine this type a bit to have a generic Network with known methods to get action + network output for given env state
-    # and previous network output, etc.
-    network: HydraPartialConfigFor[Network]
-
-    # ALG_NAME: Static[str]
-    # WANDB_LOG_ALL_SEEDS: Static[bool]
+# cs = ConfigStore.instance()
+# cs.store("base_config", Config)

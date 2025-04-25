@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -16,7 +17,6 @@ import rich.syntax
 import tqdm
 import wandb
 import yaml
-from gymnax.environments.environment import Environment, EnvParams, EnvState
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
@@ -30,7 +30,16 @@ from scaling_pqn.utils import get_mesh_axis_size
 
 logger = logging.getLogger(__name__)
 
+# So that we can see how much memory we actually are using in wandb.
+# TODO: Check the performance impact of this, and maybe only set this to False when using wandb.
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+
 SLURM_ENV = SlurmDistributedEnv.current()
+
+omegaconf.OmegaConf.register_new_resolver("not", lambda v: not bool(v))
+omegaconf.OmegaConf.register_new_resolver("min", min)
+omegaconf.OmegaConf.register_new_resolver("max", max)
+omegaconf.OmegaConf.register_new_resolver("bool", bool)
 
 # todo: Creates a .vscode folder with a settings.json file in it, even though there is a .vscode folder just one level up!
 # todo: There's also a bug with the modification of the .gitignore file. Appends weirdly to it.
@@ -69,21 +78,12 @@ def main(dict_config: omegaconf.DictConfig):
 
     config: Config = hydra_zen.instantiate(_config_dict)
 
-    train_env, train_env_params, test_env, test_env_params = make_envs(config)
-    # todo: Do we instantiate the network separately and pass it to the algo?
-    network = hydra_zen.instantiate(config.network)
-    assert False, (train_env, train_env_params, test_env, test_env_params, network)
-
-    print(config.algo)
-
-    algo = hydra_zen.instantiate(
-        config.algo,
-        env=train_env,
-        env_params=train_env_params,
-        test_env=test_env,
-        test_env_params=test_env_params,
+    algo = config.algo(
+        env=config.train_env,
+        env_params=config.train_env_params or config.train_env.default_params,
+        test_env=config.test_env,
+        test_env_params=config.test_env_params or config.test_env.default_params,
     )
-    assert False, algo
     # todo: move other options out of the `algo.config` config group.
     assert isinstance(algo, Baseline)
     if jax.process_index() == 0:
@@ -97,45 +97,6 @@ def main(dict_config: omegaconf.DictConfig):
     jax.distributed.shutdown()
     # todo: return a metric for HPO plugins to work with? What about when using vmap?
     return results
-
-
-def make_envs[TrainEnvParams: EnvParams, TestEnvParams: EnvParams](
-    config: Config,
-) -> tuple[
-    Environment[EnvState, TrainEnvParams],
-    TrainEnvParams,
-    Environment[EnvState, TestEnvParams],
-    TestEnvParams,
-]:
-    train_env = hydra_zen.instantiate(config.train_env)
-    test_env = hydra_zen.instantiate(config.test_env)
-    # train_wrappers = instantiate_values
-    # test_wrappers = env_config.pop("test_wrappers", {})
-
-    # for _wrapper_key, wrapper_config in sorted(config.common_wrappers.items()):
-    #     common_wrapper_fn = hydra_zen.instantiate(wrapper_config)
-    #     logger.info(
-    #         f"Applying wrapper (key={_wrapper_key}) {common_wrapper_fn} to both train and test envs."
-    #     )
-    #     train_env = common_wrapper_fn(train_env)
-    #     test_env = common_wrapper_fn(test_env)
-
-    for wrapper_index_key, wrapper_config in config.train_wrappers.items():
-        wrapper_partial = hydra.utils.instantiate(wrapper_config)
-        assert callable(wrapper_partial), wrapper_partial
-        logger.info(f"Applying wrapper (key={wrapper_index_key}) {wrapper_partial} to Train env.")
-        train_env = wrapper_partial(train_env)
-
-    for wrapper_index_key, wrapper_config in config.test_wrappers.items():
-        wrapper_partial = hydra.utils.instantiate(wrapper_config)
-        assert callable(wrapper_partial), wrapper_partial
-        logger.info(f"Applying wrapper (key={wrapper_index_key}) {wrapper_partial} to test env.")
-        test_env = wrapper_partial(test_env)
-
-    # Would be nice to also change those, actually.
-    train_env_params = train_env.default_params
-    test_env_params = test_env.default_params
-    return train_env, train_env_params, test_env, test_env_params
 
 
 def main_loop(algo: Baseline, config: Config) -> Results:
@@ -196,6 +157,8 @@ def main_loop(algo: Baseline, config: Config) -> Results:
 
     # wandb_init(SLURM_ENV, config, hydra_config=HydraConfig.get(), mesh=mesh)
 
+    # IDEA: Shard-map the initial_state function differently maybe, with a different mesh, so that only one device
+    # in each seed is used to get the initial state, and have it broadcasted to the other devices?
     initial_state_fn = shard_map(
         # Outer Vmap to get a function that can take the ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices]) inputs.
         # input of shape ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices])

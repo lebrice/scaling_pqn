@@ -1,22 +1,20 @@
-import ast
 import dataclasses
+import functools
+import inspect
 import logging
-import os
 import sys
 import typing
 from functools import partial
-from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Self, TypedDict
 
 import chex
+import flax
+import flax.linen
 import hydra
-import hydra_zen
-import hydra_zen.typing
 import jax
 import jax.experimental
 import jax.numpy as jnp
 import numpy as np
-import omegaconf
 import optax
 import wandb
 from flax.training.train_state import TrainState
@@ -27,28 +25,19 @@ from gymnax.environments.environment import (  # noqa
     TEnvParams,
     TEnvState,
 )
-from jax.sharding import (
-    set_mesh,  # noqa
-)
 from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.utils import (
-    MappingMixin,
     get_mesh_axis_size,
     register_dataclass,
     scan_with_progress,
 )
 
 logger = logging.getLogger(__name__)
-os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 
-SCRATCH = Path(os.environ["SCRATCH"])
-omegaconf.OmegaConf.register_new_resolver("eval", ast.literal_eval)
-omegaconf.OmegaConf.register_new_resolver("min", min)
-omegaconf.OmegaConf.register_new_resolver("max", max)
 
 # Trying to use this to cut down the time to jit the training function (current ~5 minutes)
 # jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
@@ -57,13 +46,6 @@ omegaconf.OmegaConf.register_new_resolver("max", max)
 # jax.config.update(
 #     "jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir"
 # )
-
-
-# cs = ConfigStore.instance()
-# cs.store("base_config", Config)
-
-type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
-type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
 
 
 @register_dataclass
@@ -144,29 +126,23 @@ class RunnerState:
 class Results(TypedDict):
     runner_state: RunnerState
     train_metrics: Metrics | dict[str, jax.Array]
-    # test_metrics: dict[str, jax.Array]
-
-
-# def make_train(config: "AlgoConfig") -> Callable[[chex.PRNGKey, RunnerState | None], Results]:
-#     return Baseline.from_config(config).train
 
 
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class AlgoConfig(MappingMixin):
-    _target_: Static[str] = dataclasses.field(
-        default="scaling_pqn.baseline.Baseline.from_config", init=False
-    )
+class AlgoConfig:
+    network: Static[flax.linen.Module]
 
     TOTAL_TIMESTEPS: Static[PositiveInt | PositiveFloat]
-    """BOB."""
+    # TODO: Actually get only the base train and test envs (and params) and let the algo create the wrappers.
+    # TODO: Also leave the config entries for the wrappers in the algo.
+    NUM_ENVS: Static[PositiveInt]
+    NUM_STEPS: Static[PositiveInt]
+    TEST_NUM_ENVS: Static[int]
+    TEST_NUM_STEPS: int
 
-    NUM_STEPS: Static[int]
-    NUM_ENVS: Static[int]
     NUM_MINIBATCHES: Static[int]
     NUM_EPOCHS: Static[int]
-    # todo: should it be outside the algo config?
-    ENV_NAME: Static[str]
 
     TOTAL_TIMESTEPS_DECAY: Static[PositiveInt | PositiveFloat]
     """Total number of timesteps used for decay functions."""
@@ -176,9 +152,9 @@ class AlgoConfig(MappingMixin):
     EPS_DECAY: Static[float]
     EPS_TEST: float
     LR: float
-    NORM_TYPE: Static[Literal["layer_norm", "batch_norm"] | None]
-    NORM_INPUT: bool
-    TEST_NUM_ENVS: Static[int]
+    # NORM_TYPE: Static[Literal["layer_norm", "batch_norm"] | None]
+    # NORM_INPUT: bool
+
     TEST_INTERVAL: float
     MAX_GRAD_NORM: float
     LAMBDA: float
@@ -189,7 +165,6 @@ class AlgoConfig(MappingMixin):
     MEMORY_WINDOW: Static[int]
 
     OPTIMISTIC_RESET_RATIO: int
-    TEST_NUM_STEPS: int
 
     REW_SCALE: float = 1.0
     # network options:
@@ -217,6 +192,11 @@ class AlgoConfig(MappingMixin):
     def NUM_UPDATES_DECAY(self) -> int:
         return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
 
+    def adjust_for_data_parallelism(self, data_parallel_devices: int) -> Self:
+        # IDEA: This method could be used to divide the NUM_ENVS, num_updates, or similar, to account for
+        # the fact that the update_step and initial_state are sharded across `data_parallel_devices`.
+        raise NotImplementedError("TODO")
+
 
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -225,7 +205,8 @@ class Baseline:
     env_params: EnvParams
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
-    config: "AlgoConfig"
+
+    config: AlgoConfig
 
     network: Static[RNNQNetwork]
     eps_scheduler: Static[optax.Schedule]
@@ -234,9 +215,11 @@ class Baseline:
     @classmethod
     def from_config(
         cls,
-        config: "AlgoConfig | None" = None,
-        # *,
-        # TOTAL_TIMESTEPS_DECAY: int,
+        env: Environment[EnvState, TEnvParams],
+        env_params: TEnvParams,
+        test_env: Environment[EnvState, TEnvParams],
+        test_env_params: TEnvParams,
+        config: AlgoConfig | None = None,
         **kwargs,
     ):
         if config is None:
@@ -244,15 +227,21 @@ class Baseline:
             config_class = typing.get_type_hints(cls)["config"]
             config = config_class(**kwargs)
         elif kwargs:
+            logger.debug(f"Overriding these items in the config: {kwargs}")
             config = dataclasses.replace(config, **kwargs)
         assert isinstance(config, AlgoConfig)
 
         # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY) // (config.NUM_ENVS * config.NUM_STEPS)
 
-        assert (config.NUM_STEPS * config.NUM_ENVS) % config.NUM_MINIBATCHES == 0, (
-            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+        # NOTE: To add or change the wrappers, override this method:
+        env, env_params, test_env, test_env_params = cls.wrap_envs(
+            env=env,
+            env_params=env_params,
+            test_env=test_env,
+            test_env_params=test_env_params,
+            config=config,
         )
-        env, env_params, test_env, test_env_params = cls.make_envs(config)
+        # env, env_params, test_env, test_env_params = cls.make_envs(config)
         network = cls.make_network(env, env_params, config)
 
         eps_scheduler = optax.linear_schedule(
@@ -284,45 +273,60 @@ class Baseline:
             lr=lr,
         )
 
-        from craftax.craftax_env import make_craftax_env_from_name
+    @classmethod
+    def wrap_envs(
+        cls,
+        env: Environment[EnvState, TEnvParams],
+        env_params: TEnvParams,
+        test_env: Environment[EnvState, TEnvParams],
+        test_env_params: TEnvParams,
+        config: AlgoConfig,
+    ):
+        # TODO: for now we assume that the env is a craftax env.
+        env = LogWrapper(env)
+        test_env = LogWrapper(test_env)
 
-        basic_env = make_craftax_env_from_name(
-            config.ENV_NAME, auto_reset=not config.USE_OPTIMISTIC_RESETS
-        )
-        log_env = LogWrapper(basic_env)
         if config.USE_OPTIMISTIC_RESETS:
             env = OptimisticResetVecEnvWrapper(
-                log_env,
+                env,
                 num_envs=config.NUM_ENVS,
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS),
             )
             test_env = OptimisticResetVecEnvWrapper(
-                log_env,
+                test_env,
                 num_envs=config.TEST_NUM_ENVS,
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
             )
         else:
-            env = BatchEnvWrapper(log_env, num_envs=config.NUM_ENVS)
-            test_env = BatchEnvWrapper(log_env, num_envs=config.TEST_NUM_ENVS)
-
-        env_params = basic_env.default_params
-        test_env_params = test_env.default_params
+            env = BatchEnvWrapper(env, num_envs=config.NUM_ENVS)
+            test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
 
         return env, env_params, test_env, test_env_params
 
     @classmethod
     def make_network(
-        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: "AlgoConfig"
+        cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: AlgoConfig
     ):
-        return RNNQNetwork(
-            action_dim=env.action_space(env_params).n,
-            hidden_size=config.HIDDEN_SIZE,
-            num_layers=config.NUM_LAYERS,
-            num_rnn_layers=config.NUM_RNN_LAYERS,
-            norm_type=config.NORM_TYPE,
-            norm_input=config.NORM_INPUT,
-            add_last_action=config.ADD_LAST_ACTION,
+        action_dim = env.action_space(env_params).n
+        # NOTE: For now, we assume that the network initialization gives us a "stateless" class (doesn't
+        # create any weights or do rng-dependent things).
+        # todo: Move this network initialization into the `initial_state` perhaps, so that we can
+        # also support flax.nnx modules at some point.
+        assert isinstance(config.network, functools.partial)
+        assert inspect.isclass(config.network.func) and issubclass(
+            config.network.func, flax.linen.Module
         )
+        network = config.network(action_dim=action_dim)
+        # return RNNQNetwork(
+        #     action_dim=env.action_space(env_params).n,
+        #     hidden_size=config.HIDDEN_SIZE,
+        #     num_layers=config.NUM_LAYERS,
+        #     num_rnn_layers=config.NUM_RNN_LAYERS,
+        #     norm_type=config.NORM_TYPE,
+        #     norm_input=config.NORM_INPUT,
+        #     add_last_action=config.ADD_LAST_ACTION,
+        # )
+        return network
 
     def train(
         self,
@@ -409,7 +413,7 @@ class Baseline:
 
         # step randomly to have the initial memory window
         rng, _rng = jax.random.split(rng)
-        env_steps_per_loop_iteration = config["NUM_ENVS"] * config["NUM_STEPS"]
+        env_steps_per_loop_iteration = config.NUM_ENVS * config.NUM_STEPS
         # TODO: Seems like there are `config.NUM_STEPS` extra steps being done here that aren't even used later.
         (expl_state, rng), memory_transitions = scan_with_progress(
             lambda expl_state_and_rng, _update_index: self._random_step(
@@ -533,7 +537,7 @@ class Baseline:
 
         eps = jnp.full(config.TEST_NUM_ENVS, config.EPS_TEST)
         new_action = jax.vmap(self.eps_greedy_exploration)(
-            jax.random.split(rng_a, config["TEST_NUM_ENVS"]), q_vals, eps
+            jax.random.split(rng_a, config.TEST_NUM_ENVS), q_vals, eps
         )
         # todo: there's a bug here with which rng seed is used.
         new_obs, new_env_state, reward, new_done, info = test_env.step(
@@ -586,7 +590,7 @@ class Baseline:
         )  # (num_envs, hidden_size), (1, num_envs, num_actions)
         assert isinstance(q_vals, jax.Array)
         q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
-        _rngs = jax.random.split(rng_a, config["NUM_ENVS"])
+        _rngs = jax.random.split(rng_a, config.NUM_ENVS)
 
         # Simplification:
         # eps = jnp.full(config["NUM_ENVS"], 1.0)  # random actions
@@ -853,14 +857,14 @@ class Baseline:
         def _get_target(lambda_returns_and_next_q, rew_q_done):
             reward, q, done = rew_q_done
             lambda_returns, next_q = lambda_returns_and_next_q
-            target_bootstrap = reward + config["GAMMA"] * (1 - done) * next_q
+            target_bootstrap = reward + config.GAMMA * (1 - done) * next_q
             delta = lambda_returns - next_q
-            lambda_returns = target_bootstrap + config["GAMMA"] * config["LAMBDA"] * delta
+            lambda_returns = target_bootstrap + config.GAMMA * config.LAMBDA * delta
             lambda_returns = (1 - done) * lambda_returns + done * reward
             next_q = jnp.max(q, axis=-1)
             return (lambda_returns, next_q), lambda_returns
 
-        lambda_returns = reward[-1] + config["GAMMA"] * (1 - done[-1]) * last_q
+        lambda_returns = reward[-1] + config.GAMMA * (1 - done[-1]) * last_q
         last_q = jnp.max(q_vals[-1], axis=-1)
         _, targets = jax.lax.scan(
             _get_target,

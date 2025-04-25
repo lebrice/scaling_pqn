@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # idea: make this a frozen dataclass.
 
 
-class GymnaxWrapper(Environment[TEnvState, TEnvParams]):
+class Wrapper(Environment[TEnvState, TEnvParams]):
     """Base class for Gymnax wrappers."""
 
     def __init__(self, env: Environment):
@@ -47,7 +47,7 @@ class GymnaxWrapper(Environment[TEnvState, TEnvParams]):
         return getattr(self._env, name)
 
 
-class BatchEnvWrapper(GymnaxWrapper):
+class BatchEnvWrapper(Wrapper):
     """Batches reset and step functions."""
 
     def __init__(
@@ -84,7 +84,7 @@ class BatchEnvWrapper(GymnaxWrapper):
         return obs, state, reward, done, info
 
 
-class AutoResetEnvWrapper(GymnaxWrapper):
+class AutoResetEnvWrapper(Wrapper):
     """Provides standard auto-reset functionality, providing the same behaviour as Gymnax-
     default."""
 
@@ -121,7 +121,7 @@ class AutoResetEnvWrapper(GymnaxWrapper):
         return obs, state, reward, done, info
 
 
-class OptimisticResetVecEnvWrapper(GymnaxWrapper):
+class OptimisticResetVecEnvWrapper(Wrapper):
     """Provides efficient 'optimistic' resets.
 
     The wrapper also necessarily handles the batching of environment steps and resetting.
@@ -136,12 +136,15 @@ class OptimisticResetVecEnvWrapper(GymnaxWrapper):
         reset_ratio: int,
     ):
         super().__init__(env)
-        assert num_envs % reset_ratio == 0, "Reset ratio must perfectly divide num envs."
-        if reset_ratio < num_envs:
+        # more explicit version of this:
+        # reset_ratio = min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS)
+        if reset_ratio > num_envs:
             logger.warning(
-                f"Reset ratio {reset_ratio} is less than num_envs {num_envs}. Setting it to {num_envs}."
+                f"Reset ratio {reset_ratio} is greater than num_envs {num_envs}. Setting it to {num_envs}."
             )
-            reset_ratio = min(reset_ratio, num_envs)
+            reset_ratio = num_envs
+        elif num_envs % reset_ratio != 0:
+            raise RuntimeError("Reset ratio must perfectly divide num envs.")
 
         self.num_envs = num_envs
         self.reset_ratio = reset_ratio
@@ -215,7 +218,7 @@ class LogEnvState:
 # from gymnax.wrappers import LogWrapper
 
 
-class LogWrapper(GymnaxWrapper):
+class LogWrapper(Wrapper):
     """Log the episode returns and lengths."""
 
     def __init__(self, env):

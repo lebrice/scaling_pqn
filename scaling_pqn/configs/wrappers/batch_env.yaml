@@ -1,5 +1,5 @@
-# yaml-language-server: $schema=../../.schemas/wrappers_batch_env_schema.json
+# yaml-language-server: $schema=../.schemas/wrappers_batch_env_schema.json
 batch_env:
   _target_: scaling_pqn.craftax_wrappers.BatchEnvWrapper
   _partial_: true
-  num_envs: 1024
+  num_envs: ${oc.select:algo.NUM_ENVS,1024}
