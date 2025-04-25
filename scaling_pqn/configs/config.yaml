@@ -8,7 +8,7 @@ _target_: scaling_pqn.config.Config
 # Same as `env` by default. Could also be overridden by the command line.
 test_env: ${env}
 
-jit: false
+jit: true
 
 SEED: 0
 NUM_SEEDS: 1
