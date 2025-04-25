@@ -34,5 +34,6 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 # Note: could potentially affect jax.distributed.initialize (according
 # to the warning that appears when it is used).
 # module load httpproxy/1.0
-
+# NOTE: Seems to only be necessary on the Mila cluster (otherwise we get some warning related to ptax)
+module load cuda/12.6.0
 srun uv run --offline --frozen "$@"
