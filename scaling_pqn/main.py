@@ -36,10 +36,10 @@ os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 
 SLURM_ENV = SlurmDistributedEnv.current()
 
-omegaconf.OmegaConf.register_new_resolver("not", lambda v: not bool(v))
-omegaconf.OmegaConf.register_new_resolver("min", min)
-omegaconf.OmegaConf.register_new_resolver("max", max)
-omegaconf.OmegaConf.register_new_resolver("bool", bool)
+omegaconf.OmegaConf.register_new_resolver("min", min, replace=True)
+omegaconf.OmegaConf.register_new_resolver("not", lambda v: not bool(v), replace=True)
+omegaconf.OmegaConf.register_new_resolver("max", max, replace=True)
+omegaconf.OmegaConf.register_new_resolver("bool", bool, replace=True)
 
 # todo: Creates a .vscode folder with a settings.json file in it, even though there is a .vscode folder just one level up!
 # todo: There's also a bug with the modification of the .gitignore file. Appends weirdly to it.
