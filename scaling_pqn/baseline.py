@@ -698,16 +698,16 @@ class Baseline:
             infos,
         )
         train_metrics.update(done_infos)
-
-        if config.TEST_DURING_TRAINING:
-            rng, _rng = jax.random.split(rng)
-            test_metrics = jax.lax.cond(
-                train_state.n_updates % int(config.NUM_UPDATES * config.TEST_INTERVAL) == 0,
-                lambda _: self.get_test_metrics(train_state, _rng),
-                lambda _: test_metrics,
-                operand=None,
-            )
-            # metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
+        # TODO: Re-add this outside `update_step` (in a sharded, smart way).
+        # if config.TEST_DURING_TRAINING:
+        #     rng, _rng = jax.random.split(rng)
+        #     test_metrics = jax.lax.cond(
+        #         train_state.n_updates % int(config.NUM_UPDATES * config.TEST_INTERVAL) == 0,
+        #         lambda _: self.get_test_metrics(train_state, _rng),
+        #         lambda _: test_metrics,
+        #         operand=None,
+        #     )
+        # metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
 
         runner_state = RunnerState(
             train_state=train_state,
