@@ -19,9 +19,9 @@ import jax.experimental
 import jax.numpy as jnp
 import rich
 import rich.logging
+import wandb
 from xtils.jitpp import Static
 
-import wandb
 from scaling_pqn.main import SLURM_ENV
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import register_dataclass

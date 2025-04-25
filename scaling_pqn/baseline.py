@@ -225,10 +225,11 @@ class Baseline:
     env_params: EnvParams
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
+    config: "AlgoConfig"
+
     network: Static[RNNQNetwork]
     eps_scheduler: Static[optax.Schedule]
     lr: Static[optax.ScalarOrSchedule]
-    config: "AlgoConfig"
 
     @classmethod
     def from_config(
@@ -283,15 +284,6 @@ class Baseline:
             lr=lr,
         )
 
-    @classmethod
-    def make_envs[TrainEnvParams: EnvParams, TestEnvParams: EnvParams](
-        cls, config: "AlgoConfig"
-    ) -> tuple[
-        Environment[EnvState, TrainEnvParams],
-        TrainEnvParams,
-        Environment[EnvState, TestEnvParams],
-        TestEnvParams,
-    ]:
         from craftax.craftax_env import make_craftax_env_from_name
 
         basic_env = make_craftax_env_from_name(

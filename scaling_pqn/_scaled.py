@@ -56,6 +56,7 @@ import orbax.checkpoint as ocp
 import rich.logging
 import rich.syntax
 import rich.text
+import wandb
 import yaml
 from flax.core.frozen_dict import FrozenDict
 from flax.training.train_state import TrainState
@@ -70,8 +71,6 @@ from safetensors.flax import load_file, save_file
 from typing_extensions import NotRequired
 from xtils.jitpp import Donate, Static, jit
 
-import wandb
-from scaling_pqn.baseline import setup_logging
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
     OptimisticResetVecEnvWrapper,
@@ -246,13 +245,13 @@ def main(dict_config: omegaconf.DictConfig):
     config: Config = typing.cast(Config, _config)
 
     # save_path = Path(config["SAVE_PATH"])
-    log_level = config.get("LOG_LEVEL", 1)
+    # log_level = config.get("LOG_LEVEL", 1)
     if SLURM_ENV:
-        setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
+        # setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
         task_gpus = list(range(SLURM_ENV.gpus_per_task))
         jax.distributed.initialize(local_device_ids=task_gpus)
     else:
-        setup_logging(0, 1, log_level)
+        # setup_logging(0, 1, log_level)
         task_gpus = None
 
     # If we didn't use srun and used more than one task per node

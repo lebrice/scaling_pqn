@@ -8,6 +8,8 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+from gymnax import EnvParams, EnvState
+from gymnax.environments.environment import Environment
 
 from scaling_pqn.networks.layers import BatchRenorm
 from scaling_pqn.utils import register_dataclass
@@ -45,6 +47,12 @@ class ScannedRNN(nn.Module):
         return nn.OptimizedLSTMCell(hidden_size, parent=None).initialize_carry(
             jax.random.PRNGKey(0), (*batch_size, hidden_size)
         )
+
+
+def get_action_dims[TEnvParams: EnvParams](
+    env: Environment[EnvState, TEnvParams], env_params: TEnvParams
+) -> int:
+    return env.action_space(env_params).n
 
 
 @register_dataclass

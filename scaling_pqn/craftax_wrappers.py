@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import typing
 from functools import partial
 from typing import Any
@@ -19,6 +20,7 @@ if typing.TYPE_CHECKING:
 else:
     CraftaxSymbolicEnv, CraftaxSymbolicEnvNoAutoReset = Any, Any
 
+logger = logging.getLogger(__name__)
 # idea: make this a frozen dataclass.
 
 
@@ -46,7 +48,7 @@ class GymnaxWrapper(Environment[TEnvState, TEnvParams]):
 
 
 class BatchEnvWrapper(GymnaxWrapper):
-    """Batches reset and step functions"""
+    """Batches reset and step functions."""
 
     def __init__(
         self,
@@ -83,7 +85,8 @@ class BatchEnvWrapper(GymnaxWrapper):
 
 
 class AutoResetEnvWrapper(GymnaxWrapper):
-    """Provides standard auto-reset functionality, providing the same behaviour as Gymnax-default."""
+    """Provides standard auto-reset functionality, providing the same behaviour as Gymnax-
+    default."""
 
     def __init__(self, env):
         super().__init__(env)
@@ -119,8 +122,8 @@ class AutoResetEnvWrapper(GymnaxWrapper):
 
 
 class OptimisticResetVecEnvWrapper(GymnaxWrapper):
-    """
-    Provides efficient 'optimistic' resets.
+    """Provides efficient 'optimistic' resets.
+
     The wrapper also necessarily handles the batching of environment steps and resetting.
     reset_ratio: the number of environment workers per environment reset.  Higher means more efficient but a higher
     chance of duplicate resets.
@@ -133,10 +136,16 @@ class OptimisticResetVecEnvWrapper(GymnaxWrapper):
         reset_ratio: int,
     ):
         super().__init__(env)
+        assert num_envs % reset_ratio == 0, "Reset ratio must perfectly divide num envs."
+        if reset_ratio < num_envs:
+            logger.warning(
+                f"Reset ratio {reset_ratio} is less than num_envs {num_envs}. Setting it to {num_envs}."
+            )
+            reset_ratio = min(reset_ratio, num_envs)
 
         self.num_envs = num_envs
         self.reset_ratio = reset_ratio
-        assert num_envs % reset_ratio == 0, "Reset ratio must perfectly divide num envs."
+
         self.num_resets = self.num_envs // reset_ratio
 
         self.reset_fn = jax.vmap(self._env.reset, in_axes=(0, None))
@@ -200,6 +209,10 @@ class LogEnvState:
     returned_episode_returns: float
     returned_episode_lengths: int
     timestep: int
+
+
+# TODO: Seems like a duplicate of the LogWrapper in gymnax. If there is nothing different, replace it.
+# from gymnax.wrappers import LogWrapper
 
 
 class LogWrapper(GymnaxWrapper):

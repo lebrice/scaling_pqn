@@ -1,4 +1,5 @@
 # yaml-language-server: $schema=../.schemas/algo_baseline_schema.json
+
 _target_: scaling_pqn.baseline.AlgoConfig
 
 # NOTE: In the case of the original script, it fuses the 'alg' config into the top-level config dict.

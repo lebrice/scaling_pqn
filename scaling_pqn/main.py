@@ -16,6 +16,7 @@ import rich.syntax
 import tqdm
 import wandb
 import yaml
+from gymnax.environments.environment import Environment, EnvParams, EnvState
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
@@ -63,13 +64,26 @@ def main(dict_config: omegaconf.DictConfig):
     else:
         setup_logging(0, 1, log_level)
         task_gpus = None
-
     _config_dict = OmegaConf.to_container(dict_config, resolve=True)
     assert isinstance(_config_dict, dict)
 
     config: Config = hydra_zen.instantiate(_config_dict)
+
+    train_env, train_env_params, test_env, test_env_params = make_envs(config)
+    # todo: Do we instantiate the network separately and pass it to the algo?
+    network = hydra_zen.instantiate(config.network)
+    assert False, (train_env, train_env_params, test_env, test_env_params, network)
+
     print(config.algo)
-    algo = hydra_zen.instantiate(config.algo)
+
+    algo = hydra_zen.instantiate(
+        config.algo,
+        env=train_env,
+        env_params=train_env_params,
+        test_env=test_env,
+        test_env_params=test_env_params,
+    )
+    assert False, algo
     # todo: move other options out of the `algo.config` config group.
     assert isinstance(algo, Baseline)
     if jax.process_index() == 0:
@@ -83,6 +97,45 @@ def main(dict_config: omegaconf.DictConfig):
     jax.distributed.shutdown()
     # todo: return a metric for HPO plugins to work with? What about when using vmap?
     return results
+
+
+def make_envs[TrainEnvParams: EnvParams, TestEnvParams: EnvParams](
+    config: Config,
+) -> tuple[
+    Environment[EnvState, TrainEnvParams],
+    TrainEnvParams,
+    Environment[EnvState, TestEnvParams],
+    TestEnvParams,
+]:
+    train_env = hydra_zen.instantiate(config.train_env)
+    test_env = hydra_zen.instantiate(config.test_env)
+    # train_wrappers = instantiate_values
+    # test_wrappers = env_config.pop("test_wrappers", {})
+
+    # for _wrapper_key, wrapper_config in sorted(config.common_wrappers.items()):
+    #     common_wrapper_fn = hydra_zen.instantiate(wrapper_config)
+    #     logger.info(
+    #         f"Applying wrapper (key={_wrapper_key}) {common_wrapper_fn} to both train and test envs."
+    #     )
+    #     train_env = common_wrapper_fn(train_env)
+    #     test_env = common_wrapper_fn(test_env)
+
+    for wrapper_index_key, wrapper_config in config.train_wrappers.items():
+        wrapper_partial = hydra.utils.instantiate(wrapper_config)
+        assert callable(wrapper_partial), wrapper_partial
+        logger.info(f"Applying wrapper (key={wrapper_index_key}) {wrapper_partial} to Train env.")
+        train_env = wrapper_partial(train_env)
+
+    for wrapper_index_key, wrapper_config in config.test_wrappers.items():
+        wrapper_partial = hydra.utils.instantiate(wrapper_config)
+        assert callable(wrapper_partial), wrapper_partial
+        logger.info(f"Applying wrapper (key={wrapper_index_key}) {wrapper_partial} to test env.")
+        test_env = wrapper_partial(test_env)
+
+    # Would be nice to also change those, actually.
+    train_env_params = train_env.default_params
+    test_env_params = test_env.default_params
+    return train_env, train_env_params, test_env, test_env_params
 
 
 def main_loop(algo: Baseline, config: Config) -> Results:

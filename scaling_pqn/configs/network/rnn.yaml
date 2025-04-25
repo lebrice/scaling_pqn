@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../.schemas/network_rnn_schema.json
+# RNNQNetwork(
+#     action_dim=env.action_space(env_params).n,
+#     hidden_size=config.HIDDEN_SIZE,
+#     num_layers=config.NUM_LAYERS,
+#     num_rnn_layers=config.NUM_RNN_LAYERS,
+#     norm_type=config.NORM_TYPE,
+#     norm_input=config.NORM_INPUT,
+#     add_last_action=config.ADD_LAST_ACTION,
+# )
+_target_: scaling_pqn.networks.rnn.RNNQNetwork
+_partial_: true
+action_dim: ???
+norm_input: True
+norm_type: "layer_norm" # layer_norm or batch_norm
+num_layers: 1
+hidden_size: 512
+num_rnn_layers: 1
+add_last_action: True # adds last action to the input of the rnn

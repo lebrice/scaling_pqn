@@ -2120,7 +2120,6 @@ source = { editable = "." }
 dependencies = [
     { name = "chex" },
     { name = "craftax" },
-    { name = "distrax" },
     { name = "einops" },
     { name = "flax" },
     { name = "gym" },
@@ -2150,7 +2149,6 @@ dev = [
 requires-dist = [
     { name = "chex", specifier = ">=0.1.86" },
     { name = "craftax", specifier = ">=1.4.5" },
-    { name = "distrax", specifier = ">=0.1.5" },
     { name = "einops", specifier = ">=0.8.1" },
     { name = "flax", specifier = ">=0.10.4" },
     { name = "gym", specifier = ">=0.23.1" },

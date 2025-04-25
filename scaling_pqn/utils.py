@@ -5,10 +5,12 @@ from collections.abc import Callable
 from typing import Any, overload
 
 import chex
+import hydra
 import jax
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import AbstractMesh, Mesh, get_abstract_mesh
 from jax_tqdm import scan_tqdm
+from omegaconf import DictConfig
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static, is_annotated_static
 
@@ -228,3 +230,24 @@ class MappingMixin:
 
     def items(self):
         return dataclasses.asdict(self).items()
+
+
+def instantiate_values(config_dict: DictConfig | dict | None) -> list[Any] | None:
+    """Returns the list of objects at the values in this dict of configs.
+
+    This is used for the config of the `trainer/logger` and `trainer/callbacks` fields, where
+    we can combine multiple config groups by adding entries in a dict.
+
+    For example, using `trainer/logger=wandb` and `trainer/logger=tensorboard` would result in a
+    dict with `wandb` and `tensorboard` as keys, and the corresponding config groups as values.
+
+    This would then return a list with the instantiated WandbLogger and TensorBoardLogger objects.
+    """
+    if not config_dict:
+        return None
+    objects_dict = hydra.utils.instantiate(config_dict, _recursive_=True)
+    if objects_dict is None:
+        return None
+
+    assert isinstance(objects_dict, dict | DictConfig)
+    return [v for v in objects_dict.values() if v is not None]

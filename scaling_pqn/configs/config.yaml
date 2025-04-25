@@ -1,7 +1,16 @@
 # yaml-language-server: $schema=.schemas/configs_config_schema.json
 defaults:
   - algo: baseline
-  - _self_
+  - env@train_env: craftax_symbolic_v1
+  - wrappers@train_wrappers:
+      - log_wrapper
+      - optimistic_reset
+  - env@test_env: craftax_symbolic_v1
+  - wrappers@test_wrappers:
+      - log_wrapper
+      - optimistic_reset
+  - network: rnn
+
 _target_: scaling_pqn.config.Config
 
 SEED: 0
