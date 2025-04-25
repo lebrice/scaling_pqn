@@ -1,0 +1,4 @@
+# yaml-language-server: $schema=../../.schemas/env_wrappers_log_wrapper_schema.json
+log_wrapper:
+  _target_: scaling_pqn.craftax_wrappers.LogWrapper
+  _partial_: true

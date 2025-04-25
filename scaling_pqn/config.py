@@ -1,19 +1,14 @@
 import dataclasses
 import functools
-from ast import TypeVar
 from typing import Literal
 
-import flax
-import flax.struct
 import hydra_zen.typing
-import jax
 from gymnax import EnvState
 from gymnax.environments.environment import Environment, EnvParams
-from jaxtyping import PyTree
+from typing_extensions import TypeVar
 from xtils.jitpp import Static
 
 from scaling_pqn.baseline import Baseline
-from scaling_pqn.craftax_wrappers import Wrapper
 from scaling_pqn.utils import MappingMixin, register_dataclass
 
 # todo: maybe use pydantic?
@@ -23,23 +18,20 @@ from scaling_pqn.utils import MappingMixin, register_dataclass
 type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
 type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
 
-type NetworkOutput = flax.struct.PyTreeNode
-Obs = TypeVar("Obs", bound=PyTree[jax.Array], covariant=True)
+Algo = TypeVar("Algo", bound=Baseline, default=Baseline)
 
 
 # TODO: this doesn't actually have to be registered or have static annotation, every field will be static.
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class Config(MappingMixin):
-    train_env: Environment[EnvState, EnvParams]
-    train_env_params: EnvParams | None = None
-    train_wrappers: dict[str, functools.partial[Wrapper]]
+class Config[Algo: Baseline](MappingMixin):
+    algo: functools.partial[Algo]
+
+    env: Environment[EnvState, EnvParams]
+    env_params: EnvParams | None = None
 
     test_env: Environment[EnvState, EnvParams]
     test_env_params: EnvParams | None = None
-    test_wrappers: dict[str, functools.partial[Wrapper]]
-
-    algo: functools.partial[Baseline]
 
     data_parallel_devices: Static[int] = 1
     """How many devices to use for data parallelism within a single run.
@@ -63,6 +55,18 @@ class Config(MappingMixin):
 
     Jitting can take as much as 10 minutes sometimes, so for quick debugging, set this to False.
     """
+
+    def instantiate_algo(self, **kwargs) -> Algo:
+        """Instantiate the algo from the config."""
+        algo = self.algo(
+            env=self.env,
+            env_params=self.env_params or self.env.default_params,
+            test_env=self.test_env,
+            test_env_params=self.test_env_params or self.test_env.default_params,
+            **kwargs,
+        )
+        assert isinstance(algo, Baseline)
+        return algo
 
 
 # cs = ConfigStore.instance()

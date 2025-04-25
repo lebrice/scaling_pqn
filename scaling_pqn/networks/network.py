@@ -1,5 +1,4 @@
-from ast import TypeVar
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 import flax
 import flax.struct

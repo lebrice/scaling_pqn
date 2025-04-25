@@ -77,15 +77,8 @@ def main(dict_config: omegaconf.DictConfig):
     assert isinstance(_config_dict, dict)
 
     config: Config = hydra_zen.instantiate(_config_dict)
+    algo = config.instantiate_algo()
 
-    algo = config.algo(
-        env=config.train_env,
-        env_params=config.train_env_params or config.train_env.default_params,
-        test_env=config.test_env,
-        test_env_params=config.test_env_params or config.test_env.default_params,
-    )
-    # todo: move other options out of the `algo.config` config group.
-    assert isinstance(algo, Baseline)
     if jax.process_index() == 0:
         if SLURM_ENV:
             print("Distributed env:")

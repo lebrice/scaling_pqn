@@ -1,6 +1,13 @@
 # yaml-language-server: $schema=../.schemas/algo_baseline_schema.json
 defaults:
   - network: rnn
+# IDEA: Have a config group for the wrappers to use.
+# - env_wrappers@train_wrappers:
+#     - log_wrapper
+#     - optimistic_reset
+# - env_wrappers@test_wrappers:
+#     - log_wrapper
+#     - optimistic_reset
 _target_: scaling_pqn.baseline.Baseline.from_config
 _partial_: true
 

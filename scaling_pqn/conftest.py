@@ -1,4 +1,3 @@
-import functools
 import logging
 import shlex
 from pathlib import Path
@@ -9,10 +8,10 @@ import jax
 import numpy as np
 import pytest
 from hydra import compose, initialize
-from omegaconf import DictConfig
 from tensor_regression.stats import get_simple_attributes
 
 from scaling_pqn.baseline import Baseline
+from scaling_pqn.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -83,10 +82,8 @@ def algo(config_name: str, overrides: list[str]):
         logger.info(f"Creating config with overrides: {overrides}")
         cfg = compose(config_name=config_name, overrides=overrides)
         config = hydra.utils.instantiate(cfg)
-        assert isinstance(config, DictConfig)
-        assert isinstance(config["algo"], functools.partial)
-        algo = config["algo"]()
-
+        assert isinstance(config, Config)
+        algo = config.instantiate_algo()
         assert isinstance(algo, Baseline)
         yield algo
 

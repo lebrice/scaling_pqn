@@ -1,19 +1,12 @@
 # yaml-language-server: $schema=.schemas/configs_config_schema.json
 defaults:
   - algo: baseline
-  - env@train_env: craftax_symbolic_v1
-  - wrappers@train_wrappers:
-      - log_wrapper
-      - optimistic_reset
-  - env@test_env: craftax_symbolic_v1
-  - wrappers@test_wrappers:
-      - log_wrapper
-      - optimistic_reset
+  - env: craftax_symbolic_v1
+
 _target_: scaling_pqn.config.Config
 
-test_wrappers:
-  optimistic_reset:
-    num_envs: 512
+# Same as `env` by default. Could also be overridden by the command line.
+test_env: ${env}
 
 SEED: 0
 NUM_SEEDS: 1

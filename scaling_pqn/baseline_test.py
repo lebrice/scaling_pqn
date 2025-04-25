@@ -1,5 +1,4 @@
 import dataclasses
-import functools
 import time
 
 import chex
@@ -8,14 +7,14 @@ import hydra_zen
 import jax
 import jax.numpy as jnp
 import pytest
-import rich
 from hydra import compose, initialize
 from jax import Array
-from omegaconf import DictConfig
 from tensor_regression import TensorRegressionFixture
 
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Metrics, RunnerState
+from scaling_pqn.config import Config
 from scaling_pqn.conftest import algo_config, config_name, flatten_dict, overrides
+from scaling_pqn.main import main_loop
 from scaling_pqn.utils import get_mesh_axis_size, register_dataclass
 
 
@@ -76,7 +75,7 @@ class FakeBaselineConfig(AlgoConfig): ...
 @pytest.mark.parametrize(
     overrides.__name__,
     [
-        "algo.config.NUM_ENVS=10 algo.config.NUM_STEPS=10 algo.config.NUM_MINIBATCHES=2 algo.config.TOTAL_TIMESTEPS=100",
+        "algo.NUM_ENVS=10 algo.NUM_STEPS=10 algo.TEST_NUM_ENVS=10 algo.TEST_NUM_STEPS=10 algo.NUM_MINIBATCHES=2 algo.TOTAL_TIMESTEPS=100",
         # "NUM_ENVS=128 NUM_STEPS=100 TOTAL_TIMESTEPS=10_000",
     ],
     indirect=True,
@@ -89,34 +88,28 @@ class TestBaseline:
             cfg = compose(config_name=config_name, overrides=overrides)
             # Try to instantiate this dataclass from the dict contents. If it works, then great.
             config = hydra.utils.instantiate(cfg)
-            assert isinstance(config, dict | DictConfig)
-            assert isinstance(config["algo"], functools.partial)
-            algo = config["algo"]()
+            assert isinstance(config, Config)
+            algo = config.instantiate_algo()
             assert isinstance(algo, Baseline)
             assert isinstance(algo.config, AlgoConfig)
 
-    @pytest.mark.parametrize("seed", [23])
     @pytest.mark.parametrize("jit", [True, False], ids=["jit", "no_jit"])
     def test_result_is_reproducible(
         self,
         algo: Baseline,
+        config: Config[Baseline],
         algo_config: str,
         seed: int,
         tensor_regression: TensorRegressionFixture,
         jit: bool,
     ):
-        rich.print(algo.config)
-        assert False, (algo_config, type(algo))
-        train_fn = algo.train
-        rng = jax.random.key(seed)
-        if jit:
-            t0 = time.time()
-            train_fn = jax.jit(train_fn).lower(rng).compile()
-            time_to_jit = time.time() - t0
-            print(f"Took {time_to_jit} seconds to Jit the training fn.")
+        # todo: Ideally we wouldn't use `algo.train`, but rather `main.main_loop` that does the shard-map and all.
+        t0 = time.time()
+        results = main_loop(algo, config)
+        results = jax.block_until_ready(results)
+        print(f"Took {time.time() - t0} seconds to run.")
 
-        result = train_fn(rng)
-        flat_results = flatten_dict(result)
+        flat_results = flatten_dict(results)
         # note: The `get_simple_attributes` function tries to call `min` on the rngkey arrays which raises an error,
         # so we remove them here before running the regression test.
         _flat_results_rngkeys = {k: v for k, v in flat_results.items() if k.endswith("rng")}
