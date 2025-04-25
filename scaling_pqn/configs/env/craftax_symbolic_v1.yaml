@@ -1,0 +1,4 @@
+# make_craftax_env_from_name(config["ENV_NAME"], auto_reset=not config["USE_OPTIMISTIC_RESETS"])
+_target_: craftax.craftax_env.make_craftax_env_from_name
+name: Craftax-Symbolic-v1
+auto_reset: ${not:${algo.USE_OPTIMISTIC_RESETS}}

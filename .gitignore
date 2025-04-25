@@ -131,6 +131,7 @@ celerybeat.pid
 .env
 .venv
 env/
+
 venv/
 ENV/
 env.bak/
@@ -172,7 +173,7 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
-scaling_pqn/.schemas
+.schemas
 outputs
 wandb
 slurm-*.out
@@ -183,4 +184,4 @@ logs
 
 .vscode
 .schemas
-scaling_pqn/configs/.schemas
+!scaling_pqn/configs/env

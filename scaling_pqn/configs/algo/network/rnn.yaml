@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../.schemas/network_rnn_schema.json
+# yaml-language-server: $schema=../../.schemas/network_rnn_schema.json
 # RNNQNetwork(
 #     action_dim=env.action_space(env_params).n,
 #     hidden_size=config.HIDDEN_SIZE,
