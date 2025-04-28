@@ -1,9 +1,11 @@
+import operator
 import jax
 import jax.experimental
 import jax.experimental.shard
 import jax.experimental.shard_map
 import jax.numpy as jnp
 import numpy as np
+from scaling_pqn.slurm_env import SlurmDistributedEnv
 import wandb
 from jax.sharding import AxisType, PartitionSpec, set_mesh
 
@@ -22,53 +24,61 @@ def initial_state(
     return (actor, env)
 
 
-def step(
-    actor: jax.Array,
-    env: jax.Array,
+def step(actor_and_env: tuple[jax.Array, jax.Array], input: jax.Array):
+    actor, env = actor_and_env
+    new_actor = actor + input
+    new_env = env - input
+    return (new_actor, new_env), (actor + env)
+
+
+def update_step(
+    actor_and_env: tuple[jax.Array, jax.Array],
+    step_index: int | jax.Array,
 ):
+    actor, env = actor_and_env
     # if actor.shape == (1,):
     #     actor = actor[0]
     assert actor.shape == env.shape == (), (actor.shape, env.shape)
-    return 100 * actor + env
+    (actor, env), inner_outs = jax.lax.scan(step, init=(actor, env), xs=jnp.arange(5), length=5)
+    out = 100 * jax.lax.pmean(inner_outs, axis_name="batch")
+    return (actor, env), out
+
+
+SLURM_ENV = SlurmDistributedEnv.current()
 
 
 def main():
-    jax.distributed.initialize()
+    if SLURM_ENV:
+        jax.distributed.initialize()
     base_seed = 42
     num_seeds = 1
+
+    data_parallel_devices = min(jax.device_count(), 2)
 
     initial_state_fn = initial_state
     seeds = base_seed + np.arange(num_seeds)
 
-    _runs: list = [wandb.init(project="foo_debug", name=f"foo_debug_{i}", reinit="create_new", config={"seed": seed})
-            for i, seed in enumerate(seeds)]
-
-    data_parallel_devices = jax.device_count()
+    runs: list = [
+        wandb.init(
+            project="jax_distributed_debug",
+            name=f"debug_{i}",
+            reinit="create_new",
+            config={"seed": seed},
+        )
+        for i, seed in enumerate(seeds)
+    ]
 
     mesh = jax.make_mesh(
         (num_seeds, data_parallel_devices),
         axis_names=("seed", "batch"),
         axis_types=(AxisType.Explicit, AxisType.Explicit),
     )
-    set_mesh(mesh)
-
-    # note: seems to behave differently with jax.random.PRNGKey vs jax.random.key because of its shape?
-    actor_rngs = jax.vmap(jax.random.key)(jnp.arange(num_seeds))
-    env_rngs = jax.vmap(
-        lambda a_i: jax.vmap(lambda b_i: jax.random.fold_in(a_i, b_i))(
-            jnp.arange(data_parallel_devices)
-        )
-    )(actor_rngs)
-
-    # actor_rngs = jnp.arange(4)
-    # env_rngs = jax.vmap(jax.random.split, in_axes=(0, None))(actor_rngs, data_parallel_devices)
+    actor_rngs = jax.vmap(jax.random.key)(seeds)
+    env_rngs = jax.vmap(jax.vmap(jax.random.fold_in, in_axes=(None, 0)), in_axes=(0, 0))(
+        actor_rngs, jnp.arange(data_parallel_devices)
+    )
     print(f"{actor_rngs.shape=}")
     print(f"{env_rngs.shape=}")
-
-    # actor_rngs = reshard(actor_rngs, PartitionSpec("seed"))
-    # env_rngs = reshard(env_rngs, PartitionSpec("seed", "batch"))
-    print(f"{jax.typeof(actor_rngs)=}")
-    print(f"{jax.typeof(env_rngs)=}")
 
     initial_state_fn = jax.experimental.shard_map.shard_map(
         # The initial_state function takes a single seed for model and env.
@@ -82,32 +92,28 @@ def main():
     actors, envs = initial_state_fn(actor_rngs, env_rngs)
     print(f"{jax.typeof(actors)=}")
     print(f"{jax.typeof(envs)=}")
-    # a = jnp.arange(num_seeds)
-    # b = jax.vmap(lambda a_i: (a_i + 1) * jnp.arange(0, 40, 10))(a)
-    # print(f"{a=}")
-    # print(f"{b=}")
-    # set_mesh(mesh)
-
-    # a = reshard(a, PartitionSpec("seed"))
-    # jax.debug.visualize_array_sharding(a)
-
-    _runs = [
-        wandb.init(project="multiple_run", name="parent", reinit="create_new")
-        for i, seed in enumerate(seeds)
-    ]
-
-    # b = reshard(b, PartitionSpec("seed", "batch"))
-    # jax.debug.visualize_array_sharding(b)
 
     step_fn = jax.experimental.shard_map.shard_map(
-        jax.vmap(jax.vmap(step, in_axes=(None, 0)), in_axes=(0, 0)),
+        jax.vmap(jax.vmap(update_step, in_axes=(None, 0)), in_axes=(0, 0)),
         mesh=mesh,
-        in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-        out_specs=(PartitionSpec("seed", "batch")),  # noqa
+        in_specs=((PartitionSpec("seed"), PartitionSpec("seed", "batch")), PartitionSpec()),
+        out_specs=(
+            (PartitionSpec("seed", "batch"), PartitionSpec("seed", "batch")),
+            PartitionSpec("seed", "batch"),
+        ),
     )
-    out = step_fn(actors, envs)
-    print(f"{jax.typeof(out)=}")
-    jax.debug.visualize_array_sharding(out)
+
+    actors_and_envs = (actors, envs)
+    for step_index in range(10):
+        print(f"step {step_index}")
+        actors_and_envs, outs = update_step(actors_and_envs, step_index)
+        print(f"{jax.typeof(outs)=}")
+        for i, run in enumerate(runs):
+            (actor, env), out = jax.tree.map(operator.itemgetter(i), (actors_and_envs, outs))
+            run.log({"actor": actor, "env": env, "out": out}, step=step_index)
+
+    if SLURM_ENV:
+        jax.distributed.shutdown()
 
 
 if __name__ == "__main__":
