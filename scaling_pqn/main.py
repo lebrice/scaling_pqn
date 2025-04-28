@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import operator
 import os
 import sys
 import time
@@ -18,7 +19,6 @@ import rich.logging
 import rich.pretty
 import rich.syntax
 import tqdm
-import wandb
 import yaml
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
@@ -26,6 +26,7 @@ from jax.experimental.shard_map import shard_map
 from jax.sharding import AbstractMesh, Mesh, PartitionSpec
 from omegaconf import OmegaConf
 
+import wandb
 from scaling_pqn.baseline import AlgoConfig, Baseline, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
@@ -152,70 +153,88 @@ def main_loop(algo: Baseline, config: Config) -> Results:
 
     # IDEA: Shard-map the initial_state function differently maybe, with a different mesh, so that only one device
     # in each seed is used to get the initial state, and have it broadcasted to the other devices?
+    runner_state_partitioning = RunnerState(
+        train_state=PartitionSpec("seed"),  # type: ignore
+        memory_transitions=PartitionSpec("seed", "batch"),  # type: ignore
+        expl_state=PartitionSpec("seed", "batch"),  # type: ignore
+        rng=PartitionSpec("seed", "batch"),  # type: ignore
+    )
     initial_state_fn = shard_map(
         # Outer Vmap to get a function that can take the ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices]) inputs.
         # input of shape ([NUM_SEEDS], [NUM_SEEDS, data_parallel_devices])
         jax.vmap(
             # inner Vmap over only the env_seed (to get the initial state for an rng and multiple env seeds)
             # input of shape ([], [data_parallel_devices])
-            jax.vmap(algo.initial_state, in_axes=(None, 0)),
+            jax.vmap(
+                algo.adapt_for_data_parallelism(data_parallel_devices).initial_state,
+                in_axes=(None, 0),
+                axis_name="b",
+            ),
             in_axes=(0, 0),
+            axis_name="s",
         ),
         # initial_state_fn,
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-        out_specs=PartitionSpec("seed", "batch"),
+        # todo: break down this "out_spec" because the train-state portion should be identical.
+        out_specs=runner_state_partitioning,
         # todo: Scan carry input and output got mismatched replication types [None, None, None, None, None, None, None] and [{'batch', 'seed'}, None, None, None, None, None, None]. in get_test_metrics.
         check_rep=False,
     )
     # Exception: Scan carry input and output got mismatched replication types [None, None, None, None, None, None, None] and [{'batch', 'seed'}, None, None, None, None, None, None]
     # in update_step where we do test_metrics = runner_state.test_metrics
     step_fn = shard_map(
-        jax.vmap(jax.vmap(algo.update_step, in_axes=(0, None)), in_axes=(0, None)),
+        jax.vmap(
+            jax.vmap(
+                algo.adapt_for_data_parallelism(data_parallel_devices).update_step,
+                in_axes=(0, None),
+            ),
+            in_axes=(0, None),
+        ),
         mesh=mesh,
-        in_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
-        out_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
+        in_specs=(
+            runner_state_partitioning,
+            PartitionSpec(),
+        ),
+        out_specs=(
+            runner_state_partitioning,
+            PartitionSpec(),
+        ),
         check_rep=False,
     )
     # Get a distributed testing function.
     test_fn = shard_map(
-        jax.vmap(
-            lambda train_states, rngs: jax.lax.pmean(
+        lambda train_states, rngs: jax.lax.pmean(
+            jax.vmap(
                 jax.vmap(
-                    dataclasses.replace(
-                        algo,
-                        config=dataclasses.replace(
-                            algo.config,
-                            TEST_NUM_ENVS=algo.config.TEST_NUM_ENVS // data_parallel_devices,
-                        ),
-                    ).get_test_metrics,
+                    algo.adapt_for_data_parallelism(data_parallel_devices).get_test_metrics,
                     in_axes=(None, 0),
-                )(train_states, rngs),
-                axis_name="batch",
-            ),
-            in_axes=(0, 0),
+                    axis_name="b",
+                ),
+                in_axes=(0, 0),
+                axis_name="d",
+            )(train_states, rngs),
+            axis_name="batch",
         ),
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
         out_specs=(PartitionSpec("seed", "batch")),
     )
 
-    if config.get("jit", False):
-        _start = time.time()
+    if config.jit:
         initial_state_fn = jax.jit(initial_state_fn).lower(rngs, env_seeds).compile()
         step_fn = jax.jit(step_fn)
         test_fn = jax.jit(test_fn)
-        logger.info(f"Took {time.time() - _start} to JIT the training functions.")
 
     # TODO: Have to double-check that each worker is gathering different data.
     runner_state: RunnerState = time_fn(initial_state_fn, desc="Computing initial state")(
         rngs, env_seeds
     )
 
-    # NOTE: current_update is array of ints with all the same value.
-    # todo: Is this right? Should we add one if we're resuming?
     current_update = runner_state.train_state.timesteps // env_steps_per_update_step
     assert isinstance(current_update, jax.Array)
+    # NOTE: current_update is array of ints with all the same value.
+    # todo: Is this right? Should we add one if we're resuming?
     current_update = int(current_update.flatten()[0].item())
     total_iterations = int(algo.config.TOTAL_TIMESTEPS) // env_steps_per_update_step
     # todo: configure this properly.
@@ -223,6 +242,20 @@ def main_loop(algo: Baseline, config: Config) -> Results:
 
     train_metrics = None
     test_metrics = time_fn(test_fn, desc="Initial evaluation")(runner_state.train_state, env_seeds)
+
+    if jax.process_index() == 0:
+        runs = [
+            wandb.init(
+                project="jax_distributed_debug",
+                name=f"debug_{i}",
+                # **config.wandb
+                reinit="create_new",
+                config={"seed": seed},
+            )
+            for i, seed in enumerate(seeds)
+        ]
+    else:
+        runs = []
 
     for step in tqdm.tqdm(
         range(current_update, total_iterations),
@@ -236,27 +269,34 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         runner_state, train_metrics = time_fn(step_fn, desc=f"update_step #{step}")(
             runner_state, step
         )
+        assert isinstance(runner_state.train_state.timesteps, jax.Array)
+        timestep = runner_state.train_state.timesteps.flatten()[0].item()
+        for i, run in enumerate(runs):
+            train_metrics_i = jax.tree.map(operator.itemgetter(i), train_metrics)
+            run.log({f"train/{k}": v for k, v in train_metrics_i.items()}, step=timestep)
 
         if step % test_interval == 0:
             test_rngs = rngs
             test_metrics = time_fn(test_fn, desc=f"Evaluation at step #{step}")(
                 runner_state.train_state, test_rngs
             )
+            for i, run in enumerate(runs):
+                test_metrics_i = jax.tree.map(operator.itemgetter(i), test_metrics)
+                run.log({f"test/{k}": v for k, v in test_metrics_i.items()}, step=timestep)
 
-        if jax.process_index() == 0:
-            print(f"Train metrics: {train_metrics['returned_episode_returns']}")
-            if test_metrics is not None:
-                print(f"Test metrics: {test_metrics['returned_episode_returns']}")
-
-            # wandb.log(metrics, step=step)
     test_seeds = seeds + 123
     test_rngs = jax.vmap(jax.random.key)(test_seeds)
     test_env_rngs = jax.vmap(jax.random.split, in_axes=(0, None))(test_rngs, data_parallel_devices)
     test_metrics = time_fn(test_fn, "Final evaluation")(runner_state.train_state, test_env_rngs)
+    test_metrics = jax.lax.pmean(test_metrics, axis_name="batch")
 
-    if jax.process_index() == 0:
-        rich.pretty.pprint(test_metrics)
-
+    for i, run in enumerate(runs):
+        test_metrics_i = jax.tree.map(operator.itemgetter(i), test_metrics)
+        rich.pretty.pprint(test_metrics_i)
+        run.log(
+            {f"test/{k}": v for k, v in test_metrics_i.items()},
+            step=runner_state.train_state.timesteps,
+        )
     # runner_state, metrics = scan_with_progress(
     #     iteration,
     #     init=runner_state,

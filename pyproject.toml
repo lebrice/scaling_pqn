@@ -32,7 +32,6 @@ dependencies = [
 [tool.uv.sources]
 xtils = [{ git = "https://github.com/jessefarebro/xtils" }]
 purejaxql = { git = "https://www.github.com/mttga/purejaxql" }
-tensor-regression = { git = "https://www.github.com/lebrice/tensor_regression", rev = "switch-to-uv" }
 
 
 [build-system]
@@ -43,7 +42,10 @@ build-backend = "hatchling.build"
 packages = ["scaling_pqn", "shardlib"]
 
 [dependency-groups]
-dev = ["pytest-regressions>=2.5.0", "pytest>=8.3.3", "tensor-regression>=0.0.8"]
+dev = [
+    "pytest-regressions>=2.5.0",
+ "pytest>=8.3.3",
+]
 
 [tool.ruff]
 line-length = 99

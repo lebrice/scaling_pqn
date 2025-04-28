@@ -1,13 +1,15 @@
 import operator
+
 import jax
 import jax.experimental
 import jax.experimental.shard
 import jax.experimental.shard_map
 import jax.numpy as jnp
 import numpy as np
-from scaling_pqn.slurm_env import SlurmDistributedEnv
+from jax.sharding import PartitionSpec
+
 import wandb
-from jax.sharding import AxisType, PartitionSpec, set_mesh
+from scaling_pqn.slurm_env import SlurmDistributedEnv
 
 
 def initial_state(
@@ -26,9 +28,12 @@ def initial_state(
 
 def step(actor_and_env: tuple[jax.Array, jax.Array], input: jax.Array):
     actor, env = actor_and_env
+    assert actor.size == env.size == input.size == 1, (actor.shape, env.shape, input.shape)
     new_actor = actor + input
     new_env = env - input
-    return (new_actor, new_env), (actor + env)
+    assert new_actor.shape == actor.shape
+    assert new_env.shape == env.shape
+    return (new_actor, new_env), (actor + env).mean()
 
 
 def update_step(
@@ -38,10 +43,17 @@ def update_step(
     actor, env = actor_and_env
     # if actor.shape == (1,):
     #     actor = actor[0]
-    assert actor.shape == env.shape == (), (actor.shape, env.shape)
-    (actor, env), inner_outs = jax.lax.scan(step, init=(actor, env), xs=jnp.arange(5), length=5)
-    out = 100 * jax.lax.pmean(inner_outs, axis_name="batch")
-    return (actor, env), out
+    # assert actor.shape == env.shape == (), (actor.shape, env.shape)
+    (new_actor, new_env), inner_outs = jax.lax.scan(
+        step, init=(actor, env), xs=jnp.arange(5), length=5
+    )
+    print(f"{jax.typeof(inner_outs)=}")
+    out = jax.lax.pmean(inner_outs, axis_name="batch")
+    print(f"{jax.typeof(out)=}")
+
+    assert new_actor.shape == actor.shape
+    assert new_env.shape == env.shape
+    return (new_actor, new_env), out.mean()
 
 
 SLURM_ENV = SlurmDistributedEnv.current()
@@ -51,39 +63,31 @@ def main():
     if SLURM_ENV:
         jax.distributed.initialize()
     base_seed = 42
-    num_seeds = 1
+    num_seeds = 5
 
     data_parallel_devices = min(jax.device_count(), 2)
 
     initial_state_fn = initial_state
     seeds = base_seed + np.arange(num_seeds)
 
-    runs: list = [
-        wandb.init(
-            project="jax_distributed_debug",
-            name=f"debug_{i}",
-            reinit="create_new",
-            config={"seed": seed},
-        )
-        for i, seed in enumerate(seeds)
-    ]
-
     mesh = jax.make_mesh(
-        (num_seeds, data_parallel_devices),
+        (jax.device_count() // data_parallel_devices, data_parallel_devices),
         axis_names=("seed", "batch"),
-        axis_types=(AxisType.Explicit, AxisType.Explicit),
+        # axis_types=(AxisType.Explicit, AxisType.Explicit),
     )
     actor_rngs = jax.vmap(jax.random.key)(seeds)
-    env_rngs = jax.vmap(jax.vmap(jax.random.fold_in, in_axes=(None, 0)), in_axes=(0, 0))(
-        actor_rngs, jnp.arange(data_parallel_devices)
-    )
+    env_rngs = jax.vmap(jax.random.split, in_axes=(0, None))(actor_rngs, data_parallel_devices)
     print(f"{actor_rngs.shape=}")
     print(f"{env_rngs.shape=}")
 
     initial_state_fn = jax.experimental.shard_map.shard_map(
         # The initial_state function takes a single seed for model and env.
         # Here we create a function that *could* take in everything at full shape.
-        jax.vmap(jax.vmap(initial_state, in_axes=(None, 0)), in_axes=(0, 0)),
+        jax.vmap(
+            jax.vmap(initial_state, in_axes=(None, 0), axis_name="b"),
+            in_axes=(0, 0),
+            axis_name="d",
+        ),
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
         out_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),  # noqa
@@ -93,23 +97,59 @@ def main():
     print(f"{jax.typeof(actors)=}")
     print(f"{jax.typeof(envs)=}")
 
-    step_fn = jax.experimental.shard_map.shard_map(
-        jax.vmap(jax.vmap(update_step, in_axes=(None, 0)), in_axes=(0, 0)),
+    update_step_fn = jax.experimental.shard_map.shard_map(
+        jax.vmap(
+            jax.vmap(update_step, in_axes=((None, 0), None), axis_name="b"),
+            in_axes=((0, 0), None),
+            axis_name="d",
+        ),
         mesh=mesh,
         in_specs=((PartitionSpec("seed"), PartitionSpec("seed", "batch")), PartitionSpec()),
         out_specs=(
-            (PartitionSpec("seed", "batch"), PartitionSpec("seed", "batch")),
+            (PartitionSpec("seed"), PartitionSpec("seed", "batch")),
             PartitionSpec("seed", "batch"),
         ),
     )
 
-    actors_and_envs = (actors, envs)
-    for step_index in range(10):
+    if jax.process_index() == 0:
+        runs = [
+            wandb.init(
+                project="jax_distributed_debug",
+                name=f"debug_{i}",
+                reinit="create_new",
+                config={"seed": seed},
+            )
+            for i, seed in enumerate(seeds)
+        ]
+    else:
+        runs = []
+
+    outs = jnp.zeros(1)
+    for step_index in range(3):
         print(f"step {step_index}")
-        actors_and_envs, outs = update_step(actors_and_envs, step_index)
-        print(f"{jax.typeof(outs)=}")
+        print(f"Step {step_index} before: {jax.typeof(actors)=}")
+        print(f"Step {step_index} before: {jax.typeof(envs)=}")
+        print(f"Step {step_index} before: {jax.typeof(outs)=}")
+        assert actors.size == num_seeds
+        assert envs.size == num_seeds * data_parallel_devices
+
+        actors = actors.reshape((num_seeds,))
+        assert envs.shape == (num_seeds, data_parallel_devices), envs.shape
+
+        (actors, envs), outs = update_step_fn((actors, envs), step_index)
+        # todo: why are the shapes of actors_and_envs different than the inputs?
+        print(f"Step {step_index} after: {jax.typeof(actors)=}")
+        print(f"Step {step_index} after: {jax.typeof(envs)=}")
+        print(f"Step {step_index} after: {jax.typeof(outs)=}")
+        assert actors.size == num_seeds
+        assert envs.size == num_seeds * data_parallel_devices
+
+        assert actors.shape == (num_seeds, 1), actors.shape
+        assert envs.shape == (num_seeds, data_parallel_devices), envs.shape
+
         for i, run in enumerate(runs):
-            (actor, env), out = jax.tree.map(operator.itemgetter(i), (actors_and_envs, outs))
+            (actor, env), out = jax.tree.map(operator.itemgetter(i), ((actors, envs), outs))
+            print(f"Seed#{i}: {actor=}, {env=}, {out=}")
             run.log({"actor": actor, "env": env, "out": out}, step=step_index)
 
     if SLURM_ENV:

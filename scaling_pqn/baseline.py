@@ -16,7 +16,6 @@ import jax.experimental
 import jax.numpy as jnp
 import numpy as np
 import optax
-import wandb
 from flax.training.train_state import TrainState
 from gymnax.environments.environment import (  # noqa
     Environment,
@@ -28,6 +27,7 @@ from gymnax.environments.environment import (  # noqa
 from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
 
+import wandb
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.utils import (
@@ -274,6 +274,22 @@ class Baseline:
             lr=lr,
         )
 
+    def adapt_for_data_parallelism(self, data_parallel_devices: int) -> Self:
+        """Adapt the algo for data-parallellism.
+
+        Assuming that the current config is the "global" config (with data parallelism turned on),
+        this returns the same algo, but with some config entries changed (NUM_ENVS, TEST_NUM_ENVS,
+        etc).
+        """
+        return dataclasses.replace(
+            self,
+            config=dataclasses.replace(
+                self.config,
+                NUM_ENVS=self.config.NUM_ENVS // data_parallel_devices,
+                TEST_NUM_ENVS=self.config.TEST_NUM_ENVS // data_parallel_devices,
+            ),
+        )
+
     @classmethod
     def wrap_envs(
         cls,
@@ -457,17 +473,24 @@ class Baseline:
         test_env = self.test_env
         env_params = self.env_params
 
-        rng, _rng = jax.random.split(rng)
-        init_obs, env_state = test_env.reset(_rng, env_params)
-        init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
-        init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
-        init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
+        rng, env_key = jax.random.split(rng)
+        # init_obs, env_state = test_env.reset(_rng, env_params)
+        # init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
+        # init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
+        # init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
 
         step_state = (
-            ExplorationState(
-                hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state
+            ExplorationState.init(
+                env_key=env_key,
+                env=test_env,
+                env_params=env_params,
+                network=network,
+                num_envs=config.TEST_NUM_ENVS,
             ),
-            _rng,
+            # ExplorationState(
+            #     hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state
+            # ),
+            env_key,
         )
         # todo: some error in sharding input/output here causes us to have to use check_rep=False
         # in shard_map of initial_step.
