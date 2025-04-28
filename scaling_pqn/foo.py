@@ -3,6 +3,7 @@ import jax.experimental
 import jax.experimental.shard
 import jax.experimental.shard_map
 import jax.numpy as jnp
+import numpy as np
 import wandb
 from jax.sharding import AxisType, PartitionSpec, set_mesh
 
@@ -32,36 +33,16 @@ def step(
 
 
 def main():
-    initial_state_fn = initial_state
-
-    # base_rng = jax.random.key(42)
-
-    # actor_rng, env_rng = jax.random.split(base_rng, 2)
-    # print(f"Base: {initial_state_fn(actor_rng, env_rng)=}")
-    # actor_rng = jax.random.key(123)
-    # env_rng = jax.random.key(456)
-
-    # print(
-    #     f"Vmapped across actor rng: {jax.vmap(initial_state_fn, in_axes=(0, None))(jax.random.split(actor_rng, 3), env_rng)=}"
-    # )
-    # print(
-    #     f"Vmapped across env rng: {jax.vmap(initial_state_fn, in_axes=(0, None))(jax.random.split(actor_rng, 3), env_rng)=}"
-    # )
-    # print(
-    #     f"Vmapped across both: {jax.vmap(initial_state_fn, in_axes=(0, 0))(jax.random.split(actor_rng, 3), jax.random.split(env_rng, 3))=}"
-    # )
-    # print(
-    #     f"Vmap of Vmap: {
-    #         jax.vmap(
-    #             jax.vmap(initial_state_fn, in_axes=(None, 0), axis_name='batch'),
-    #             in_axes=(0, None),
-    #             axis_name='seeds',
-    #         )(jax.random.split(actor_rng, 3), jax.random.split(env_rng, 3))
-    #     =}"
-    # )
+    jax.distributed.initialize()
     base_seed = 42
     num_seeds = 1
-    seeds = base_seed + jnp.arange(num_seeds)
+
+    initial_state_fn = initial_state
+    seeds = base_seed + np.arange(num_seeds)
+
+    _runs: list = [wandb.init(project="foo_debug", name=f"foo_debug_{i}", reinit="create_new", config={"seed": seed})
+            for i, seed in enumerate(seeds)]
+
     data_parallel_devices = jax.device_count()
 
     mesh = jax.make_mesh(
