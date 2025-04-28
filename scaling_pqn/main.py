@@ -218,7 +218,7 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         ),
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-        out_specs=(PartitionSpec("seed", "batch")),
+        out_specs=(PartitionSpec("seed")),
     )
 
     if config.jit:
