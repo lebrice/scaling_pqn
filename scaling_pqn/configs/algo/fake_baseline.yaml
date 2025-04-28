@@ -2,4 +2,4 @@
 defaults:
   - baseline
   - _self_
-_target_: scaling_pqn.baseline_test.FakeBaselineConfig
+_target_: scaling_pqn.baseline_test.FakeBaseline.from_config

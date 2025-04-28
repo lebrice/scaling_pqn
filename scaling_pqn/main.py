@@ -1,8 +1,10 @@
 import dataclasses
+import functools
 import logging
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import hydra
@@ -13,6 +15,7 @@ import jax.numpy as jnp
 import omegaconf
 import rich
 import rich.logging
+import rich.pretty
 import rich.syntax
 import tqdm
 import wandb
@@ -46,7 +49,7 @@ omegaconf.OmegaConf.register_new_resolver("bool", bool, replace=True)
 auto_schema_plugin.config = auto_schema_plugin.AutoSchemaPluginConfig(
     add_headers=True,  # temporary workaround for the bad vscode settings.json file location bug.
     schemas_dir=Path(__file__).parent / "configs" / ".schemas",
-    quiet=False,
+    # quiet=False,
     verbose=True,
     # repo_root=Path(__file__).parent.parent, # todo: Add this or a param to control the vscode settings.json file location.
 )
@@ -86,7 +89,14 @@ def main(dict_config: omegaconf.DictConfig):
         print("Config:")
         rich.print(rich.syntax.Syntax(yaml.dump(_config_dict), lexer="yaml"))
 
-    results = main_loop(algo, config)
+    _start = time.time()
+    results = time_fn(main_loop)(algo, config)
+    time_taken = time.time() - _start
+    n_steps_done = results["runner_state"].train_state.timesteps
+    logger.info(
+        f"{n_steps_done} env steps were done ({n_steps_done / time_taken} steps/s overall, including time to JIT.)"
+    )
+
     jax.distributed.shutdown()
     # todo: return a metric for HPO plugins to work with? What about when using vmap?
     return results
@@ -120,30 +130,20 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     env_steps_per_update_step *= data_parallel_devices
     total_iterations = int(algo.config.TOTAL_TIMESTEPS) // env_steps_per_update_step
 
-    # Could potentially enable doing a 2seeds X 2 gpus per seed (rectangular setup).
+    # Could potentially enable doing a 2 seeds X 2 gpus per seed or similar.
     mesh = jax.make_mesh(
         (jax.device_count() // data_parallel_devices, data_parallel_devices), ("seed", "batch")
     )
-    # set it globally, if we're actually using shard_map.
-    # set_mesh(mesh)
 
     # TODO: Look into `flax.jax_utils.replicate` and how it is used in the Stoix repo
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
-
-    logger.info("starting to create and JIT the train_fn.")
-    # t0 = time.time()
-
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
-
     # todo: support loading the initial state from a checkpoint.
     # TODO: When loading the state from a checkpoint, make sure
     # that the rngs are different within a single run's data parallel devices.
 
-    # todo: wandb.init with multiple runs.
-    # from scaling_pqn.wandb_logging import Runs, Run
+    logger.info("Starting to create the training functions.")
 
-    # rng = jax.random.key(config.SEED)
-    # rngs = jax.random.split(rng, config.NUM_SEEDS)
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     rngs = jax.vmap(jax.random.key)(seeds)
     env_seeds = jax.vmap(jax.random.split, in_axes=(0, None))(rngs, data_parallel_devices)
@@ -178,40 +178,52 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         check_rep=False,
     )
     # Get a distributed testing function.
-    # test_fn = shard_map(
-    #     jax.vmap(
-    #         jax.vmap(algo.get_test_metrics, in_axes=(None, 0)),
-    #         in_axes=(0, 0),
-    #     ),
-    #     mesh=mesh,
-    #     in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-    #     out_specs=(PartitionSpec("seed", "batch")),
-    # )
+    test_fn = shard_map(
+        jax.vmap(
+            lambda train_states, rngs: jax.lax.pmean(
+                jax.vmap(
+                    dataclasses.replace(
+                        algo,
+                        config=dataclasses.replace(
+                            algo.config,
+                            TEST_NUM_ENVS=algo.config.TEST_NUM_ENVS // data_parallel_devices,
+                        ),
+                    ).get_test_metrics,
+                    in_axes=(None, 0),
+                )(train_states, rngs),
+                axis_name="batch",
+            ),
+            in_axes=(0, 0),
+        ),
+        mesh=mesh,
+        in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
+        out_specs=(PartitionSpec("seed", "batch")),
+    )
 
     if config.get("jit", False):
         _start = time.time()
         initial_state_fn = jax.jit(initial_state_fn).lower(rngs, env_seeds).compile()
         step_fn = jax.jit(step_fn)
+        test_fn = jax.jit(test_fn)
         logger.info(f"Took {time.time() - _start} to JIT the training functions.")
 
-    logger.info("Creating initial state.")
-    t0 = time.time()
     # TODO: Have to double-check that each worker is gathering different data.
-    runner_state: RunnerState = initial_state_fn(rngs, env_seeds)
-    runner_state = jax.block_until_ready(runner_state)
-    print(f"Computing initial state took {time.time() - t0} seconds.")
-    # jax.debug.visualize_array_sharding(runner_state.rng)
+    runner_state: RunnerState = time_fn(initial_state_fn, desc="Computing initial state")(
+        rngs, env_seeds
+    )
 
+    # NOTE: current_update is array of ints with all the same value.
     # todo: Is this right? Should we add one if we're resuming?
     current_update = runner_state.train_state.timesteps // env_steps_per_update_step
     assert isinstance(current_update, jax.Array)
-    # NOTE: current_update is array of ints with all the same value.
     current_update = int(current_update.flatten()[0].item())
-
-    # todo: should we shard_map here instead of around `train`?
-    # Perhaps we'd get the progress bar and wandb logging to work then, no?
-    metrics = None
     total_iterations = int(algo.config.TOTAL_TIMESTEPS) // env_steps_per_update_step
+    # todo: configure this properly.
+    test_interval = 10
+
+    train_metrics = None
+    test_metrics = time_fn(test_fn, desc="Initial evaluation")(runner_state.train_state, env_seeds)
+
     for step in tqdm.tqdm(
         range(current_update, total_iterations),
         initial=current_update,
@@ -221,15 +233,29 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         unit="Environment steps",
         desc="Training...",
     ):
-        t0 = time.time()
-        runner_state, metrics = step_fn(runner_state, step)
-        metrics = jax.block_until_ready(metrics)
-        time_taken = time.time() - t0
-        print(f"Step {step} took {time_taken} seconds.")
+        runner_state, train_metrics = time_fn(step_fn, desc=f"update_step #{step}")(
+            runner_state, step
+        )
+
+        if step % test_interval == 0:
+            test_rngs = rngs
+            test_metrics = time_fn(test_fn, desc=f"Evaluation at step #{step}")(
+                runner_state.train_state, test_rngs
+            )
+
         if jax.process_index() == 0:
-            print(f"Metrics: {metrics['returned_episode_returns']}")
-        # todo: Only log from the first GPU in each data-parallel group.
-        # wandb.log(metrics, step=step)
+            print(f"Train metrics: {train_metrics['returned_episode_returns']}")
+            if test_metrics is not None:
+                print(f"Test metrics: {test_metrics['returned_episode_returns']}")
+
+            # wandb.log(metrics, step=step)
+    test_seeds = seeds + 123
+    test_rngs = jax.vmap(jax.random.key)(test_seeds)
+    test_env_rngs = jax.vmap(jax.random.split, in_axes=(0, None))(test_rngs, data_parallel_devices)
+    test_metrics = time_fn(test_fn, "Final evaluation")(runner_state.train_state, test_env_rngs)
+
+    if jax.process_index() == 0:
+        rich.pretty.pprint(test_metrics)
 
     # runner_state, metrics = scan_with_progress(
     #     iteration,
@@ -246,17 +272,12 @@ def main_loop(algo: Baseline, config: Config) -> Results:
     # )
 
     # at least some training should happen, right? (when reloading maybe that's not true?)
-    assert metrics is not None
+    assert train_metrics is not None
 
-    time_taken = time.time() - _start
-    logger.info(f"Took {time_taken} seconds to complete.")
-    n_steps_done = runner_state.train_state.timesteps
-    logger.info(
-        f"{n_steps_done} env steps were done ({n_steps_done / time_taken} steps/s overall, including time to JIT.)"
-    )
     return Results(
         runner_state=runner_state,
-        train_metrics=metrics,
+        test_metrics=test_metrics,
+        train_metrics=train_metrics,
     )
 
 
@@ -324,10 +345,7 @@ def wandb_init(
         id = None  # let wandb figure out the ID to use.
         group = None
 
-    tags = [
-        algo_config["ENV_NAME"].upper(),
-        f"jax_{jax.__version__}",
-    ]
+    tags = [f"jax_{jax.__version__}"]
     if hydra_config.job.config_name:
         tags.append(hydra_config.job.config_name)
     # jax.experimental.io_callback(wandb.log, )
@@ -341,7 +359,7 @@ def wandb_init(
         entity=config.ENTITY if config.ENTITY else None,
         project=config.PROJECT if config.PROJECT else None,
         # dir=save_dir,  # todo: not sure this is actually good to use.
-        mode=algo_config.WANDB_MODE,  # if "http_proxy" not in os.environ else "offline"),
+        mode=config.WANDB_MODE,  # if "http_proxy" not in os.environ else "offline"),
         resume="allow",  # TODO: Try the new "create_new" option.
         tags=tags,
         name=name,
@@ -350,11 +368,6 @@ def wandb_init(
         # mode=config["WANDB_MODE"],
         # todo: use a flattened config with '.' as separator.
         config=dict(
-            **{
-                k: v
-                for k, v in algo_config.items()
-                if k not in ["ENTITY", "PROJECT", "WANDB_MODE"]
-            },
             dist_env=dataclasses.asdict(dist_env) if dist_env else None,
             effective_num_envs=effective_num_envs,
             effective_batch_size=effective_batch_size,
@@ -362,6 +375,20 @@ def wandb_init(
         settings=wandb.Settings(code_dir="."),
         save_code=True,
     )
+
+
+def time_fn[**P, OutT](fn: Callable[P, OutT], desc: str = ""):
+    desc = desc or fn.__name__
+
+    @functools.wraps(fn)
+    def _wrapped(*args: P.args, **kwargs: P.kwargs) -> OutT:
+        t0 = time.time()
+        out = fn(*args, **kwargs)
+        out = jax.block_until_ready(out)
+        logger.debug(f"`{desc}` took {time.time() - t0} seconds to run.")
+        return out
+
+    return _wrapped
 
 
 if __name__ == "__main__":

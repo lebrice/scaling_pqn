@@ -3,7 +3,6 @@ import time
 
 import chex
 import hydra
-import hydra_zen
 import jax
 import jax.numpy as jnp
 import pytest
@@ -59,14 +58,14 @@ class FakeBaseline(Baseline):
                 step=runner_state.train_state.step + 1,
             ),
         )
-        metrics = runner_state.test_metrics
+        train_metrics = self.get_test_metrics(runner_state.train_state, runner_state.rng)
         jax.debug.print("Fake update step {}", _unused_update_index)
-        return runner_state, metrics
+        return runner_state, train_metrics
 
 
 # todo: really weird to have the config point to the algo and the algo to the config.
 @register_dataclass
-@hydra_zen.hydrated_dataclass(target=FakeBaseline.from_config, frozen=True, kw_only=True)
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class FakeBaselineConfig(AlgoConfig): ...
 
 

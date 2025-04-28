@@ -119,13 +119,14 @@ class RunnerState:
     train_state: CustomTrainState
     memory_transitions: Transition  # (removed)
     expl_state: ExplorationState
-    test_metrics: dict | None  # why is this in here?
+    # test_metrics: dict | None  # why is this in here?
     rng: chex.PRNGKey
 
 
 class Results(TypedDict):
     runner_state: RunnerState
     train_metrics: Metrics | dict[str, jax.Array]
+    test_metrics: Metrics | dict[str, jax.Array]
 
 
 @register_dataclass
@@ -393,14 +394,15 @@ class Baseline:
 
         # rng, _rng = jax.random.split(rng)
         test_metrics_key, initial_expl_key = jax.random.split(env_seed)
-        test_metrics = self.get_test_metrics(
-            train_state,
-            test_metrics_key,
-            # config=config,
-            # network=network,
-            # test_env=test_env,
-            # env_params=env_params,
-        )
+        # todo: why do we run tests in the initial_state?
+        # test_metrics = self.get_test_metrics(
+        #     train_state,
+        #     test_metrics_key,
+        #     # config=config,
+        #     # network=network,
+        #     # test_env=test_env,
+        #     # env_params=env_params,
+        # )
 
         # rng, _rng = jax.random.split(rng)
         expl_state = ExplorationState.init(
@@ -440,7 +442,7 @@ class Baseline:
             train_state=train_state,
             memory_transitions=memory_transitions,
             expl_state=expl_state,
-            test_metrics=test_metrics,
+            # test_metrics=test_metrics,
             rng=_rng,
         )
 
@@ -637,7 +639,6 @@ class Baseline:
         train_state = runner_state.train_state
         memory_transitions = runner_state.memory_transitions
         expl_state = runner_state.expl_state
-        test_metrics = runner_state.test_metrics
         rng = runner_state.rng
 
         # SAMPLE PHASE
@@ -712,7 +713,7 @@ class Baseline:
             train_state=train_state,
             memory_transitions=memory_transitions,
             expl_state=expl_state,
-            test_metrics=test_metrics,
+            # test_metrics=test_metrics,
             rng=rng,
         )
 
