@@ -454,14 +454,13 @@ class Baseline:
         network = self.network
         test_env = self.test_env
         env_params = self.env_params
-        if not config.TEST_DURING_TRAINING:
-            return None
 
         rng, _rng = jax.random.split(rng)
         init_obs, env_state = test_env.reset(_rng, env_params)
         init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
         init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
         init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
+
         step_state = (
             ExplorationState(
                 hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state

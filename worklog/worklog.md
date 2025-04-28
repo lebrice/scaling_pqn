@@ -42,3 +42,12 @@ Support for running multiple seeds at once isn't there yet. There are issues aro
 
 - Debugging data parallelism with shard_map setup.
 - Restructure the config group to make more sense and reduce redundant jitting time due to static fields in algo config
+
+# 2025-04-28
+
+- Let's get wandb logging working (finally)
+
+Other todos:
+
+- Need to make sure that the train-state portion of the runner_state is the same across replicas.
+-

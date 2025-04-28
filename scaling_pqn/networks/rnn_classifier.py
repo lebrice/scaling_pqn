@@ -1,16 +1,15 @@
-from scaling_pqn.networks.layers import BatchRenorm
-from scaling_pqn.networks.rnn import ScannedRNN
-
-# todo: double-check, what's the max reward at any given step?
-CRAFTAX_MAX_RETURN = 226
+from collections.abc import Sequence
+from typing import Literal
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
+from scaling_pqn.networks.layers import BatchRenorm
+from scaling_pqn.networks.rnn import ScannedRNN
 
-from collections.abc import Sequence
-from typing import Literal
+# todo: double-check, what's the max reward at any given step?
+CRAFTAX_MAX_RETURN = 226
 
 
 def hl_gauss_transform(

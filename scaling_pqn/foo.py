@@ -3,6 +3,7 @@ import jax.experimental
 import jax.experimental.shard
 import jax.experimental.shard_map
 import jax.numpy as jnp
+import wandb
 from jax.sharding import AxisType, PartitionSpec, set_mesh
 
 
@@ -58,7 +59,9 @@ def main():
     #         )(jax.random.split(actor_rng, 3), jax.random.split(env_rng, 3))
     #     =}"
     # )
+    base_seed = 42
     num_seeds = 1
+    seeds = base_seed + jnp.arange(num_seeds)
     data_parallel_devices = jax.device_count()
 
     mesh = jax.make_mesh(
@@ -107,11 +110,16 @@ def main():
     # a = reshard(a, PartitionSpec("seed"))
     # jax.debug.visualize_array_sharding(a)
 
+    _runs = [
+        wandb.init(project="multiple_run", name="parent", reinit="create_new")
+        for i, seed in enumerate(seeds)
+    ]
+
     # b = reshard(b, PartitionSpec("seed", "batch"))
     # jax.debug.visualize_array_sharding(b)
 
     step_fn = jax.experimental.shard_map.shard_map(
-        jax.vmap(jax.vmap(step, in_axes=(None, 0))),
+        jax.vmap(jax.vmap(step, in_axes=(None, 0)), in_axes=(0, 0)),
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
         out_specs=(PartitionSpec("seed", "batch")),  # noqa

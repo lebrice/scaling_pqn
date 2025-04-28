@@ -177,6 +177,17 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         out_specs=(PartitionSpec("seed", "batch"), PartitionSpec()),
         check_rep=False,
     )
+    # Get a distributed testing function.
+    # test_fn = shard_map(
+    #     jax.vmap(
+    #         jax.vmap(algo.get_test_metrics, in_axes=(None, 0)),
+    #         in_axes=(0, 0),
+    #     ),
+    #     mesh=mesh,
+    #     in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
+    #     out_specs=(PartitionSpec("seed", "batch")),
+    # )
+
     if config.get("jit", False):
         _start = time.time()
         initial_state_fn = jax.jit(initial_state_fn).lower(rngs, env_seeds).compile()

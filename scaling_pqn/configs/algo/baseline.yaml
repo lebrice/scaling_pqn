@@ -38,7 +38,7 @@ OPTIMISTIC_RESET_RATIO: 16
 # LOG_ACHIEVEMENTS: False
 
 # evaluation
-# TODO: Re-enable this. Seems to make everythign super slow. Perhaps there's a mistake in how it's conditionally invoked in update_step?
+# TODO: Re-enable this. Seems to make everything super slow. Perhaps there's a mistake in how it's conditionally invoked in update_step?
 TEST_DURING_TRAINING: False
 TEST_INTERVAL: 0.01 # in terms of total updates
 TEST_NUM_ENVS: 512

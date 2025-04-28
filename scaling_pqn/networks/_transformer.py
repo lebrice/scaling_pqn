@@ -1,20 +1,21 @@
 """TODO: This transformer is from the Seqax repo. It isn't yet adapted for RL."""
 
+import hashlib
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from functools import partial
-from typing import Any
+from typing import Any, Union, get_args
 
 import chex
 import einops
 import jax
+import jax.ad_checkpoint
 import jax.numpy as jnp
-from jax import lax
-from jax.tree_util import tree_leaves
-from typeguard import typechecked
-
+import omegaconf
 import shardlib.shardops as shardops
 import shardlib.shardtypes as shardtypes
+from jax import lax
+from jax.tree_util import tree_leaves
 from shardlib.shardtypes import (
     bf16,
     bool_,
@@ -23,6 +24,7 @@ from shardlib.shardtypes import (
     pytree_dataclass,
     u32,
 )
+from typeguard import typechecked
 
 
 @dataclass(frozen=True)
@@ -365,7 +367,7 @@ class State:
     adam_nu: Model
 
     @staticmethod
-    def init(hparams: Hparams, rng: PRNGKey) -> "State":
+    def init(hparams: Hparams, rng: chex.PRNGKey) -> "State":
         weights = Model.init(hparams, rng)
         adam_mu = jax.tree.map(lambda p: p * 0.0, weights)
         adam_nu = jax.tree.map(lambda p: p * 0.0, weights)
@@ -473,14 +475,6 @@ def training_step(
 
 """Extra utilities for JAX and Python."""
 
-import hashlib
-from dataclasses import fields, is_dataclass
-from typing import Union, get_args
-
-import jax
-import jax.ad_checkpoint
-import omegaconf
-
 
 def fold_in_str(key: jax.Array, string: str) -> jax.Array:
     """Returns a PRNG key derived from an initial PRNG key and a string input.
@@ -556,7 +550,8 @@ def explicit_activation_checkpointing(f):
 
 
 def save_for_backward[T: jax.Array](x: T) -> T:
-    """Saves a value for the backwards pass in a function annotated with explicit_activation_checkpointing()."""
+    """Saves a value for the backwards pass in a function annotated with
+    explicit_activation_checkpointing()."""
     # The actual name isn't important, just the fact that it _is_ named, so that
     # the save_any_names_but_these() policy causes it to be saved.
     return jax.ad_checkpoint.checkpoint_name(x, name="seqax_save_for_backward")
