@@ -1,9 +1,7 @@
 import dataclasses
 import functools
 import logging
-import operator
 import os
-import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -24,10 +22,10 @@ import yaml
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
-from jax.sharding import AbstractMesh, Mesh, PartitionSpec, set_mesh
+from jax.sharding import AbstractMesh, Mesh, PartitionSpec
 from omegaconf import OmegaConf
 
-from scaling_pqn.baseline import AlgoConfig, Baseline, Results, RunnerState
+from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import get_mesh_axis_size
@@ -126,7 +124,11 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         data_parallel_devices = n_devices
 
     logger.info("Starting to create the training functions.")
-    return simple_run(algo, config)
+    if config.NUM_SEEDS == 1:
+        if jax.device_count() > 1:
+            return data_parallel_run(algo, config)
+        return simple_run(algo, config)
+    raise NotImplementedError("TODO")
 
 
 def simple_run(
@@ -144,15 +146,18 @@ def simple_run(
         update_step = jax.jit(update_step)
 
     test_seed = config.SEED + 123
+    rng = jax.random.key(config.SEED)
+    test_rng = jax.random.key(test_seed)
+
     wandb_run = wandb.init(
         reinit="create_new", config={"seed": config.SEED, "test_seed": test_seed}
     )
     steps_per_update = algo.config.NUM_ENVS * algo.config.NUM_STEPS
 
-    runner_state = initial_state(jax.random.key(config.SEED))
-    test_metrics = get_test_metrics(runner_state.train_state, jax.random.key(test_seed))
+    runner_state = initial_state(rng)
+    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     wandb_run.log(add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps)
-
+    train_metrics = None
     for step in tqdm.tqdm(
         range(0, algo.config.TOTAL_TIMESTEPS // steps_per_update),
         unit_scale=steps_per_update,
@@ -160,10 +165,11 @@ def simple_run(
         runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
         wandb_run.log(add_prefix("train/", train_metrics), step=runner_state.train_state.timesteps)
         if step % 10 == 0:
-            test_metrics = get_test_metrics(runner_state.train_state, jax.random.key(test_seed))
+            test_metrics = get_test_metrics(runner_state.train_state, test_rng)
             wandb_run.log(
                 add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
             )
+    assert train_metrics is not None
     return Results(
         runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
     )
@@ -176,125 +182,81 @@ def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
 
 def data_parallel_run(algo: Baseline, config: Config):
     mesh = jax.make_mesh((jax.device_count(),), ("batch",))
-    set_mesh(mesh)
+    # divide the number of environments per device and re-wrap the environments.
     algo = algo.adapt_for_data_parallelism(data_parallel_devices=mesh.size)
 
-    initial_state = algo.initial_state
-    get_test_metrics = algo.get_test_metrics
-    update_step = algo.update_step
+    def initial_state(rng: jax.Array) -> RunnerState:
+        env_rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.size))
+        return shard_map(
+            algo.initial_state,
+            mesh=mesh,
+            in_specs=(PartitionSpec(), PartitionSpec("batch")),
+            out_specs=PartitionSpec("batch"),
+        )(rng, env_rngs)
 
-    # TODO: Fix this:
-    initial_state = shard_map(
-        initial_state,
-        mesh=mesh,
-        in_specs=PartitionSpec("batch"),
-        out_specs=PartitionSpec("batch"),
-    )
-    get_test_metrics = shard_map(
-        get_test_metrics,
-        mesh=mesh,
-        in_specs=PartitionSpec("batch"),
-        out_specs=PartitionSpec("batch"),
-    )
-    update_step = shard_map(
-        update_step,
-        mesh=mesh,
-        in_specs=PartitionSpec("batch"),
-        out_specs=PartitionSpec("batch"),
-    )
+    def get_test_metrics(train_state: CustomTrainState, rng: jax.Array) -> dict[str, jax.Array]:
+        test_rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.size))
+        test_metrics = shard_map(
+            algo.get_test_metrics,
+            mesh=mesh,
+            in_specs=(PartitionSpec(), PartitionSpec("batch")),
+            out_specs=PartitionSpec("batch"),
+        )(train_state, test_rngs)
+        return jax.lax.pmean(test_metrics, axis_name="batch")
+
+    def update_step(
+        runner_state: RunnerState, step: jax.Array
+    ) -> tuple[RunnerState, dict[str, jax.Array]]:
+        runner_state, dp_train_metrics = shard_map(
+            algo.update_step,
+            mesh=mesh,
+            in_specs=(PartitionSpec("batch"), PartitionSpec()),
+            out_specs=(PartitionSpec("batch"), PartitionSpec("batch")),
+        )(runner_state, step)
+        train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")
+        # todo: Need to double-check that the `runner_state.train_state` is identical across devices,
+        # only because we pmean the grads and batch_stats in learn_phase
+        return runner_state, train_metrics
 
     if config.jit:
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
         update_step = jax.jit(update_step)
 
-    rng = jax.random.key(config.SEED)
-    test_rng = jax.random.key(config.SEED + 123)
+    seed = config.SEED
+    test_seed = seed + 123
 
-    # rngs = jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
-    # env_rngs = jax.device_put(env_rngs, jax.NamedSharding(mesh, PartitionSpec("seed", "batch")))
-    # TODO: Have to double-check that each worker is indeed gathering different data.
+    rng = jax.random.key(seed)
+    test_rng = jax.random.key(test_seed)
+
     runner_state: RunnerState = initial_state(rng)
-    # rich.pretty.pprint(jax.tree.map(jax.typeof, runner_state))
+    rich.pretty.pprint(jax.tree.map(jax.typeof, runner_state))
 
-    env_steps_per_update_step = algo.config.NUM_ENVS * algo.config.NUM_STEPS
-    current_update = runner_state.train_state.timesteps // env_steps_per_update_step
-    assert isinstance(current_update, jax.Array)
-    # NOTE: current_update is array of ints with all the same value.
-    # todo: Is this right? Should we add one if we're resuming?
-    current_update = int(current_update.flatten()[0].item())
-    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // env_steps_per_update_step
-    # todo: configure this properly.
-    test_interval = 10
-    train_metrics = None
-    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-
-    if jax.process_index() == 0:
-        seeds = [config.SEED]
-        runs = [
-            wandb.init(
-                project="jax_distributed_debug",
-                name=f"debug_{i}",
-                # **config.wandb
-                reinit="create_new",
-                config={"seed": seed},
-            )
-            for i, seed in enumerate(seeds)
-        ]
-    else:
-        runs = []
-
-    for step in tqdm.tqdm(
-        range(current_update, total_iterations),
-        initial=current_update,
-        total=total_iterations,
-        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-        unit_scale=env_steps_per_update_step,
-        unit="Environment steps",
-        desc="Training...",
-    ):
-        runner_state, train_metrics = time_fn(update_step, desc=f"update_step #{step}")(
-            runner_state, step
-        )
-        assert isinstance(runner_state.train_state.timesteps, jax.Array)
-        timestep = runner_state.train_state.timesteps.flatten()[0].item()
-
-        for i, run in enumerate(runs):
-            train_metrics_i = jax.tree.map(operator.itemgetter(i), train_metrics)
-            run.log({f"train/{k}": v for k, v in train_metrics_i.items()}, step=timestep)
-
-        if step % test_interval == 0:
-            test_rngs = ...
-            test_metrics = time_fn(get_test_metrics, desc=f"Evaluation at step #{step}")(
-                runner_state.train_state, test_rngs
-            )
-            for i, run in enumerate(runs):
-                test_metrics_i = jax.tree.map(operator.itemgetter(i), test_metrics)
-                run.log({f"test/{k}": v for k, v in test_metrics_i.items()}, step=timestep)
-
-    test_seeds = config.SEED + 123
-    test_rngs = jax.vmap(jax.random.key)(test_seeds)
-
-    assert isinstance(runner_state.train_state.timesteps, jax.Array)
-    timestep = runner_state.train_state.timesteps.flatten()[0].item()
-
-    test_metrics = time_fn(get_test_metrics, "Final evaluation")(
-        runner_state.train_state, test_rngs
+    wandb_run = wandb.init(
+        reinit="create_new",
+        config={"seed": config.SEED, "test_seed": test_seed},
     )
-    test_metrics = jax.lax.pmean(test_metrics, axis_name="batch")
+    # Same as before, since we divide up the environments between devices.
+    steps_per_update = algo.config.NUM_ENVS * algo.config.NUM_STEPS
 
-    for i, run in enumerate(runs):
-        test_metrics_i = jax.tree.map(operator.itemgetter(i), test_metrics)
-        rich.pretty.pprint(test_metrics_i)
-        run.log(add_prefix("test/", test_metrics_i), step=timestep)
-
-    # at least some training should happen, right? (when reloading maybe that's not true?)
+    runner_state = initial_state(jax.random.key(config.SEED))
+    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+    wandb_run.log(add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps)
+    train_metrics = None
+    for step in tqdm.tqdm(
+        range(0, algo.config.TOTAL_TIMESTEPS // steps_per_update),
+        unit_scale=steps_per_update,
+    ):
+        runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
+        wandb_run.log(add_prefix("train/", train_metrics), step=runner_state.train_state.timesteps)
+        if step % 10 == 0:
+            test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+            wandb_run.log(
+                add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
+            )
     assert train_metrics is not None
-
     return Results(
-        runner_state=runner_state,
-        test_metrics=test_metrics,
-        train_metrics=train_metrics,
+        runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
     )
 
 
