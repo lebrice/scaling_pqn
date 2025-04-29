@@ -16,6 +16,7 @@ import jax.experimental
 import jax.numpy as jnp
 import numpy as np
 import optax
+import wandb
 from flax.training.train_state import TrainState
 from gymnax.environments.environment import (  # noqa
     Environment,
@@ -27,7 +28,6 @@ from gymnax.environments.environment import (  # noqa
 from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
 
-import wandb
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
 from scaling_pqn.utils import (
@@ -202,8 +202,12 @@ class AlgoConfig:
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Baseline:
-    env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
+    env: Static[Environment[EnvState, EnvParams]]
+    """The base environment (without any wrappers)."""
     env_params: EnvParams
+
+    train_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
+    train_env_params: EnvParams
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     test_env_params: EnvParams
 
@@ -235,15 +239,14 @@ class Baseline:
         # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY) // (config.NUM_ENVS * config.NUM_STEPS)
 
         # NOTE: To add or change the wrappers, override this method:
-        env, env_params, test_env, test_env_params = cls.wrap_envs(
+        train_env, train_env_params, test_env, test_env_params = cls.wrap_envs(
             env=env,
             env_params=env_params,
             test_env=test_env,
             test_env_params=test_env_params,
             config=config,
         )
-        # env, env_params, test_env, test_env_params = cls.make_envs(config)
-        network = cls.make_network(env, env_params, config)
+        network = cls.make_network(env=env, env_params=env_params, config=config)
 
         eps_scheduler = optax.linear_schedule(
             init_value=config.EPS_START,
@@ -267,6 +270,8 @@ class Baseline:
             config=config,
             env=env,
             env_params=env_params,
+            train_env=train_env,
+            train_env_params=train_env_params,
             test_env=test_env,
             test_env_params=test_env_params,
             network=network,
@@ -281,13 +286,25 @@ class Baseline:
         this returns the same algo, but with some config entries changed (NUM_ENVS, TEST_NUM_ENVS,
         etc).
         """
+        new_config = dataclasses.replace(
+            self.config,
+            NUM_ENVS=self.config.NUM_ENVS // data_parallel_devices,
+            TEST_NUM_ENVS=self.config.TEST_NUM_ENVS // data_parallel_devices,
+        )
+        train_env, train_env_params, test_env, test_env_params = self.wrap_envs(
+            env=self.env,
+            env_params=self.env_params,
+            test_env=self.test_env,
+            test_env_params=self.test_env_params,
+            config=new_config,
+        )
         return dataclasses.replace(
             self,
-            config=dataclasses.replace(
-                self.config,
-                NUM_ENVS=self.config.NUM_ENVS // data_parallel_devices,
-                TEST_NUM_ENVS=self.config.TEST_NUM_ENVS // data_parallel_devices,
-            ),
+            train_env=train_env,
+            train_env_params=train_env_params,
+            test_env=test_env,
+            test_env_params=test_env_params,
+            config=new_config,
         )
 
     @classmethod
@@ -390,21 +407,15 @@ class Baseline:
             env_seed = jax.random.fold_in(rng, 1)
 
         config = self.config
-        env = self.env
-        env_params = self.env_params
+        env = self.train_env
+        env_params = self.train_env_params
         # test_env = self.test_env
         network = self.network
 
         # INIT NETWORK AND OPTIMIZER
 
-        # create_agent_fn = lambda rng: create_agent(
         rng, _rng = jax.random.split(rng)
-        train_state = self.create_agent(
-            rng,
-            # env=env,
-            # env_params=env_params,
-            # network=network,
-        )
+        train_state = self.create_agent(rng)
 
         # TRAINING LOOP
 
@@ -471,7 +482,7 @@ class Baseline:
         config = self.config
         network = self.network
         test_env = self.test_env
-        env_params = self.env_params
+        env_params = self.train_env_params
 
         rng, env_key = jax.random.split(rng)
         # init_obs, env_state = test_env.reset(_rng, env_params)
@@ -527,7 +538,7 @@ class Baseline:
         config = self.config
         network = self.network
         test_env = self.test_env
-        env_params = self.env_params
+        env_params = self.train_env_params
 
         expl_state, rng = step_state
         # hs, last_obs, last_done, last_action, env_state, rng = step_state
@@ -585,8 +596,8 @@ class Baseline:
     ):
         network = self.network
         config = self.config
-        env = self.env
-        env_params = self.env_params
+        env = self.train_env
+        env_params = self.train_env_params
 
         expl_state, rng = carry
         hs = expl_state.hs
@@ -601,6 +612,7 @@ class Baseline:
         _obs = last_obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
         _done = last_done[np.newaxis]  # (1 (dummy time), num_envs)
         _last_action = last_action[np.newaxis]  # (1 (dummy time), num_envs)
+
         new_hs, q_vals = network.apply(
             {
                 "params": train_state.params,
@@ -906,8 +918,8 @@ class Baseline:
         *,
         train_state: CustomTrainState,
     ):
-        env = self.env
-        env_params = self.env_params
+        env = self.train_env
+        env_params = self.train_env_params
         network = self.network
         config = self.config
         eps_scheduler = self.eps_scheduler
@@ -968,7 +980,7 @@ class Baseline:
             rng
         )  # a key for sampling random actions and one for picking
         greedy_actions = jnp.argmax(q_vals, axis=-1)
-        chosed_actions = jnp.where(
+        chosen_actions = jnp.where(
             jax.random.uniform(rng_e, greedy_actions.shape)
             < eps,  # pick the actions that should be random
             jax.random.randint(
@@ -976,15 +988,15 @@ class Baseline:
             ),  # sample random actions,
             greedy_actions,
         )
-        return chosed_actions
+        return chosen_actions
 
     # # @jit
     def create_agent(
         self,
         rng: chex.PRNGKey,
     ):
-        env = self.env
-        env_params = self.env_params
+        env = self.train_env
+        env_params = self.train_env_params
         network = self.network
         lr = self.lr
         max_grad_norm = self.config.MAX_GRAD_NORM
@@ -1032,4 +1044,4 @@ def log_wandb(thing: Any, *, step: int | jax.Array):
 if __name__ == "__main__":
     from scaling_pqn.main import main
 
-    hydra.main(config_path="./configs", config_name="baseline")(main.__wrapped__)()
+    hydra.main(config_path="./configs", config_name="config")(main.__wrapped__)()

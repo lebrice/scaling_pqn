@@ -11,7 +11,6 @@ from pathlib import Path
 import hydra
 import hydra_zen
 import jax
-import jax.experimental
 import jax.numpy as jnp
 import omegaconf
 import rich
@@ -19,6 +18,7 @@ import rich.logging
 import rich.pretty
 import rich.syntax
 import tqdm
+import wandb
 import yaml
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
@@ -26,7 +26,6 @@ from jax.experimental.shard_map import shard_map
 from jax.sharding import AbstractMesh, Mesh, PartitionSpec
 from omegaconf import OmegaConf
 
-import wandb
 from scaling_pqn.baseline import AlgoConfig, Baseline, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
@@ -59,7 +58,7 @@ auto_schema_plugin.config = auto_schema_plugin.AutoSchemaPluginConfig(
 @hydra.main(version_base=None, config_path="./configs", config_name="config")
 def main(dict_config: omegaconf.DictConfig):
     # save_path = Path(config["SAVE_PATH"])
-    log_level = dict_config.get("LOG_LEVEL", 2)
+    log_level = int(dict_config["log_level"])
     if SLURM_ENV and SLURM_ENV.num_tasks > 1:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
         # If we didn't use srun and used more than one task per node
@@ -219,6 +218,11 @@ def main_loop(algo: Baseline, config: Config) -> Results:
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
         out_specs=(PartitionSpec("seed")),
+    )
+
+    print("Env seeds distribution across devices:")
+    jax.debug.visualize_array_sharding(
+        jax.device_put(env_seeds, jax.NamedSharding(mesh, PartitionSpec("seed", "batch")))
     )
 
     if config.jit:

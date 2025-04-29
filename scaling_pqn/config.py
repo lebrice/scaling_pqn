@@ -48,7 +48,7 @@ class Config[Algo: Baseline](MappingMixin):
     PROJECT: Static[str]
     ENTITY: Static[str]
 
-    LOG_LEVEL: Static[int] = 2
+    log_level: Static[int] = 2
 
     jit: Static[bool] = False
     """Whether to use JIT compilation for the initial_state and step functions.

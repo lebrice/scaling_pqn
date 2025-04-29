@@ -18,6 +18,8 @@ WANDB_MODE: "disabled" # set to online or offline to activate wandb
 ENTITY: ""
 PROJECT: ""
 
+log_level: 2
+
 hydra:
   run:
     dir: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
