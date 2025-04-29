@@ -120,7 +120,7 @@ class RunnerState:
     memory_transitions: Transition  # (removed)
     expl_state: ExplorationState
     # test_metrics: dict | None  # why is this in here?
-    rng: chex.PRNGKey
+    rng: chex.PRNGKey  # todo: remove to make more explicit?
 
 
 class Results(TypedDict):
@@ -134,7 +134,7 @@ class Results(TypedDict):
 class AlgoConfig:
     network: Static[flax.linen.Module]
 
-    TOTAL_TIMESTEPS: Static[PositiveInt | PositiveFloat]
+    TOTAL_TIMESTEPS: Static[int | float]
     # TODO: Actually get only the base train and test envs (and params) and let the algo create the wrappers.
     # TODO: Also leave the config entries for the wrappers in the algo.
     NUM_ENVS: Static[PositiveInt]
@@ -205,7 +205,10 @@ class Baseline:
     env: Static[Environment[EnvState, EnvParams]]
     """The base environment (without any wrappers)."""
     env_params: EnvParams
+    base_test_env: Static[Environment[EnvState, EnvParams]]
+    base_test_env_params: EnvParams
 
+    # Wrapped environments:
     train_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
     train_env_params: EnvParams
     test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
@@ -239,11 +242,11 @@ class Baseline:
         # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY) // (config.NUM_ENVS * config.NUM_STEPS)
 
         # NOTE: To add or change the wrappers, override this method:
-        train_env, train_env_params, test_env, test_env_params = cls.wrap_envs(
+        train_env, train_env_params, wrapped_test_env, wrapped_test_env_params = cls.wrap_envs(
             env=env,
             env_params=env_params,
-            test_env=test_env,
-            test_env_params=test_env_params,
+            base_test_env=test_env,
+            base_test_env_params=test_env_params,
             config=config,
         )
         network = cls.make_network(env=env, env_params=env_params, config=config)
@@ -270,9 +273,11 @@ class Baseline:
             config=config,
             env=env,
             env_params=env_params,
+            base_test_env=test_env,
+            base_test_env_params=test_env_params,
             train_env=train_env,
             train_env_params=train_env_params,
-            test_env=test_env,
+            test_env=wrapped_test_env,
             test_env_params=test_env_params,
             network=network,
             eps_scheduler=eps_scheduler,
@@ -294,8 +299,8 @@ class Baseline:
         train_env, train_env_params, test_env, test_env_params = self.wrap_envs(
             env=self.env,
             env_params=self.env_params,
-            test_env=self.test_env,
-            test_env_params=self.test_env_params,
+            base_test_env=self.base_test_env,
+            base_test_env_params=self.base_test_env_params,
             config=new_config,
         )
         return dataclasses.replace(
@@ -310,19 +315,27 @@ class Baseline:
     @classmethod
     def wrap_envs(
         cls,
+        *,
         env: Environment[EnvState, TEnvParams],
         env_params: TEnvParams,
-        test_env: Environment[EnvState, TEnvParams],
-        test_env_params: TEnvParams,
+        base_test_env: Environment[EnvState, TEnvParams] | None = None,
+        base_test_env_params: TEnvParams | None = None,
         config: AlgoConfig,
     ):
+        if base_test_env is None:
+            base_test_env = env
+        if base_test_env_params is None:
+            base_test_env_params = env_params
+
         # TODO: for now we assume that the env is a craftax env.
-        env = LogWrapper(env)
-        test_env = LogWrapper(test_env)
+        train_env = LogWrapper(env)
+        train_env_params = env_params
+        test_env = LogWrapper(base_test_env)
+        test_env_params = base_test_env_params
 
         if config.USE_OPTIMISTIC_RESETS:
-            env = OptimisticResetVecEnvWrapper(
-                env,
+            train_env = OptimisticResetVecEnvWrapper(
+                train_env,
                 num_envs=config.NUM_ENVS,
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS),
             )
@@ -332,10 +345,9 @@ class Baseline:
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
             )
         else:
-            env = BatchEnvWrapper(env, num_envs=config.NUM_ENVS)
+            train_env = BatchEnvWrapper(train_env, num_envs=config.NUM_ENVS)
             test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
-
-        return env, env_params, test_env, test_env_params
+        return train_env, train_env_params, test_env, test_env_params
 
     @classmethod
     def make_network(
@@ -442,25 +454,22 @@ class Baseline:
 
         # step randomly to have the initial memory window
         rng, _rng = jax.random.split(rng)
-        env_steps_per_loop_iteration = config.NUM_ENVS * config.NUM_STEPS
-        # TODO: Seems like there are `config.NUM_STEPS` extra steps being done here that aren't even used later.
-        (expl_state, rng), memory_transitions = scan_with_progress(
+
+        # TODO: Issues here with sharding:
+        # "Scan carry input and output got mismatched replication types
+        #     [None, None, None, None, None, None, None]
+        # and [{'batch', 'seed'}, None, None, None, None, None, None].
+        (expl_state, rng), memory_transitions = jax.lax.scan(
             lambda expl_state_and_rng, _update_index: self._random_step(
-                expl_state_and_rng,
-                _update_index,
-                train_state=train_state,
-                # env=env,
-                # env_params=env_params,
-                # network=network,
-                # config=config,
+                expl_state_and_rng, _update_index, train_state=train_state
             ),
             init=(expl_state, _rng),
-            xs=jnp.arange(config.MEMORY_WINDOW + config.NUM_STEPS),
-            length=config.MEMORY_WINDOW + config.NUM_STEPS,
-            desc="Collecting initial random transitions",
-            disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-            unit_scale=env_steps_per_loop_iteration,
-            unit="Environment steps",
+            xs=jnp.arange(config.MEMORY_WINDOW),
+            length=config.MEMORY_WINDOW,
+            # desc="Collecting initial random transitions",
+            # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+            # unit_scale=env_steps_per_loop_iteration,
+            # unit="Environment steps",
         )
 
         # train
@@ -606,8 +615,8 @@ class Baseline:
         last_action = expl_state.action
         env_state = expl_state.env_state
 
-        rng, rng_a, rng_s = jax.random.split(rng, 3)
-        assert isinstance(rng, jax.Array)
+        new_rng, rng_a, rng_s = jax.random.split(rng, 3)
+        assert isinstance(new_rng, jax.Array)
 
         _obs = last_obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
         _done = last_done[np.newaxis]  # (1 (dummy time), num_envs)
@@ -647,14 +656,14 @@ class Baseline:
             last_action=last_action,
             q_vals=q_vals,
         )
-        expl_state = ExplorationState(
+        new_expl_state = ExplorationState(
             hs=new_hs,
             obs=new_obs,
             done=new_done,
             action=new_action,
             env_state=new_env_state,
         )
-        return (expl_state, rng), transition
+        return (new_expl_state, new_rng), transition
 
     # @jit
     def update_step(
@@ -679,6 +688,7 @@ class Baseline:
         # SAMPLE PHASE
         # step the env
         rng, _rng = jax.random.split(rng)
+        # TODO: Why is `rng` being overwritten here?
         (expl_state, rng), (transitions, infos) = jax.lax.scan(
             lambda expl_state_and_rng, _unused_step_index: self._step_env(
                 expl_state_and_rng,
@@ -696,7 +706,8 @@ class Baseline:
 
         # insert the transitions into the memory
         memory_transitions = jax.tree.map(
-            lambda x, y: jnp.concatenate([x[config.NUM_STEPS :], y], axis=0),
+            lambda old, new: jnp.concatenate([old[-config.MEMORY_WINDOW :], new], axis=0),
+            # lambda x, y: jnp.concatenate([x[config.NUM_STEPS :], y], axis=0),
             memory_transitions,
             transitions,
         )
@@ -827,11 +838,12 @@ class Baseline:
         batch_stats = updates["batch_stats"]
 
         # if get_mesh_axis_size("batch"):  # Using data parallelism
-        # todo: would be nice to always be able to do this, but unfortunately
-        # if we're not in a shard-map context this mean errors out because there is no 'batch' axis.
-        grads = jax.lax.pmean(grads, axis_name="batch")
-        # todo: what to do about the batch statistics though? Is averaging them ok?
-        batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
+        if get_mesh_axis_size("batch"):
+            # todo: would be nice to always be able to do this, but unfortunately
+            # if we're not in a shard-map context this mean errors out because there is no 'batch' axis.
+            grads = jax.lax.pmean(grads, axis_name="batch")
+            # todo: what to do about the batch statistics though? Is averaging them ok?
+            batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
 
         train_state = train_state.apply_gradients(grads=grads)
         train_state = dataclasses.replace(
@@ -995,21 +1007,29 @@ class Baseline:
         self,
         rng: chex.PRNGKey,
     ):
-        env = self.train_env
-        env_params = self.train_env_params
+        env = self.env
+        env_params = self.env_params
         network = self.network
         lr = self.lr
         max_grad_norm = self.config.MAX_GRAD_NORM
 
-        init_x = (
-            jnp.zeros(
-                (1, 1, *env.observation_space(env_params).shape)
-            ),  # (time_step, batch_size, obs_size)
-            jnp.zeros((1, 1)),  # (time_step, batch size)
-            jnp.zeros((1, 1)),  # (time_step, batch size)
-        )  # (obs, dones, last_actions)
+        obs = env.observation_space(env_params).sample(rng)
+        done = jnp.zeros((), dtype=bool)
+        last_action = env.action_space(env_params).sample(rng)
+        # (time_step, batch_size, obs_size)
+        (obs, done, last_action) = jax.tree.map(
+            lambda v: jnp.expand_dims(v, axis=[0, 1]), (obs, done, last_action)
+        )
+
+        # init_x = (
+        #     jnp.zeros(
+        #         (1, 1, *env.observation_space(env_params).shape)
+        #     ),  # (time_step, batch_size, obs_size)
+        #     jnp.zeros((1, 1)),  # (time_step, batch size)
+        #     jnp.zeros((1, 1)),  # (time_step, batch size)
+        # )  # (obs, dones, last_actions)
         init_hs = network.initialize_carry(1)  # (batch_size, hidden_dim)
-        network_variables = network.init(rng, init_hs, *init_x, train=False)
+        network_variables = network.init(rng, init_hs, obs, done, last_action, train=False)
         tx = optax.chain(
             optax.clip_by_global_norm(max_grad_norm),
             optax.radam(learning_rate=lr),
