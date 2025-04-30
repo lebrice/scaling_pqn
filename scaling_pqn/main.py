@@ -188,7 +188,7 @@ def data_parallel_run(algo: Baseline, config: Config):
     def initial_state(rng: jax.Array) -> RunnerState:
         env_rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.size))
         return shard_map(
-            algo.initial_state,
+            jax.vmap(algo.initial_state, in_axes=(None, 0)),
             mesh=mesh,
             in_specs=(PartitionSpec(), PartitionSpec("batch")),
             out_specs=PartitionSpec("batch"),

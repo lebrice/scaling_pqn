@@ -11,7 +11,7 @@ set -eof pipefail
 
 
 # Prevents changes in the python files from messing up future jobs.
-repo="~/repos/scaling_pqn" # could also use the current directory.
+repo="$HOME/repos/scaling_pqn" # could also use the current directory.
 dest="$SLURM_TMPDIR/$(basename "$repo")"
 if [[ -n "$GIT_COMMIT" ]]; then
     git clone "$repo" "$dest"
