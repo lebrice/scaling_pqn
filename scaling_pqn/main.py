@@ -192,6 +192,7 @@ def data_parallel_run(algo: Baseline, config: Config):
             mesh=mesh,
             in_specs=(PartitionSpec(), PartitionSpec("batch")),
             out_specs=PartitionSpec("batch"),
+            check_rep=False,
         )(rng, env_rngs)
 
     def get_test_metrics(train_state: CustomTrainState, rng: jax.Array) -> dict[str, jax.Array]:
@@ -201,6 +202,7 @@ def data_parallel_run(algo: Baseline, config: Config):
             mesh=mesh,
             in_specs=(PartitionSpec(), PartitionSpec("batch")),
             out_specs=PartitionSpec("batch"),
+            check_rep=False,
         )(train_state, test_rngs)
         return jax.lax.pmean(test_metrics, axis_name="batch")
 
@@ -212,6 +214,7 @@ def data_parallel_run(algo: Baseline, config: Config):
             mesh=mesh,
             in_specs=(PartitionSpec("batch"), PartitionSpec()),
             out_specs=(PartitionSpec("batch"), PartitionSpec("batch")),
+            check_rep=False,
         )(runner_state, step)
         train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")
         # todo: Need to double-check that the `runner_state.train_state` is identical across devices,
