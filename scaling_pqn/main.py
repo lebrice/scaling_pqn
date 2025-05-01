@@ -352,7 +352,9 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
-        wandb_runs_grid, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
+        wandb_runs_grid,
+        jax.device_get(add_prefix("test/", test_metrics)),
+        step=runner_state.train_state.timesteps,
     )
     # Log at least every after each 5 % of the total number of updates
     steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
@@ -387,7 +389,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
         if step % log_interval == 0:
             wandb_log(
                 wandb_runs_grid,
-                add_prefix("train/", train_metrics),
+                jax.device_get(add_prefix("train/", train_metrics)),
                 step=runner_state.train_state.timesteps,
             )
             start = time.time()
@@ -453,6 +455,8 @@ def wandb_log(
 
     Doesn't work under jax.jit (intentionally so).
     """
+    if jax.process_index() != 0:
+        return
     if isinstance(step, jax.Array):
         # Assume it's the same timestep for all runs, otherwise things might be tricky.
         step = step.item() if step.ndim == 0 else step.flatten()[0].item()
