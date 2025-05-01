@@ -32,7 +32,7 @@ from wandb.sdk.wandb_run import Run
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
-from scaling_pqn.utils import get_mesh_axis_size
+from scaling_pqn.utils import SCRATCH, get_mesh_axis_size
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,16 @@ omegaconf.OmegaConf.register_new_resolver("min", min, replace=True)
 omegaconf.OmegaConf.register_new_resolver("not", lambda v: not bool(v), replace=True)
 omegaconf.OmegaConf.register_new_resolver("max", max, replace=True)
 omegaconf.OmegaConf.register_new_resolver("bool", bool, replace=True)
+
+
+# Trying to use this to cut down the time to jit the training function (current ~5 minutes)
+jax.config.update("jax_compilation_cache_dir", str((SCRATCH or Path("/tmp")) / "jax_cache"))
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+jax.config.update(
+    "jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir"
+)
+
 
 # todo: Creates a .vscode folder with a settings.json file in it, even though there is a .vscode folder just one level up!
 # todo: There's also a bug with the modification of the .gitignore file. Appends weirdly to it.
@@ -344,7 +354,6 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     wandb_log(
         wandb_runs_grid, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
     )
-
     # Log at least every after each 5 % of the total number of updates
     steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
     num_iterations = (
@@ -357,20 +366,19 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     )
 
     train_metrics = None
-    for step in (
-        pbar := _get_pbar(
-            algo.config,
-            current_timestep=runner_state.train_state.timesteps,
-            num_seeds=config.NUM_SEEDS,
-        )
+    for step in _get_pbar(
+        algo.config,
+        current_timestep=runner_state.train_state.timesteps,
+        num_seeds=config.NUM_SEEDS,
     ):
         start = time.time()
         runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
+        assert isinstance(runner_state, RunnerState)
         runner_state = jax.block_until_ready(runner_state)
         dt = time.time() - start
         wandb_log(
             wandb_runs_grid,
-            {"train/steps_per_second": pbar.unit_scale / dt},
+            {"train/steps_per_second": steps_per_iter / dt},
             step=runner_state.train_state.timesteps,
             unstack=False,
         )
@@ -452,6 +460,7 @@ def wandb_log(
 
     if not isinstance(wandb_run, Sequence):
         # Base case: single run, single metric.
+        logger.debug("Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step)
         wandb_run.log(metrics, step=step)
     else:
         for i, wandb_run in enumerate(wandb_run):
