@@ -31,8 +31,6 @@ from jax.sharding import AbstractMesh, AxisType, Mesh, PartitionSpec
 from omegaconf import OmegaConf
 from wandb.sdk.wandb_run import Run
 
-import scaling_pqn
-import scaling_pqn.utils
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
@@ -160,41 +158,6 @@ def main_loop(algo: Baseline, config: Config) -> list[Results]:
     with mesh:
         return run_multiple_seeds_in_grid_shard_map(algo, config)
 
-    # seeds = config.SEED + jnp.arange(jax.local_device_count())
-
-    # results_grid: Results = jax.pmap(run_with_seed)()
-    # print(results_grid["test_metrics"]["returned_episode_returns"])
-    # flattened_results = [
-    #     jax.tree_map(operator.itemgetter((i, j)), results_grid)
-    #     for i in range(mesh.axis_sizes[0])
-    #     for j in range(config.NUM_SEEDS)
-    # ]
-    # return flattened_results
-
-
-def all_nones[T](config: T, **kwargs) -> T:
-    """Returns a copy of the dataclass with all fields that are not in kwargs with a value of None.
-
-    The fields that are in kwargs take their corresponding value.
-    """
-    assert dataclasses.is_dataclass(config)
-    assert not isinstance(config, type)
-    return dataclasses.replace(
-        config,
-        **{
-            k.name: (
-                None
-                if not dataclasses.is_dataclass(val := getattr(config, k.name))
-                else all_nones(val)
-            )
-            for k in dataclasses.fields(config)
-            if k.name not in kwargs
-            and k.init
-            and not scaling_pqn.utils.is_annotated_static(k.type)
-        },
-        **kwargs,
-    )
-
 
 def single_run(
     algo: Baseline,
@@ -225,7 +188,7 @@ def single_run(
 
     # Initial evaluation:
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    print(f"Initial test metrics: {test_metrics['returned_episode_returns']}")
+    logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_run.log(add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps)
 
     train_metrics = None
@@ -237,13 +200,15 @@ def single_run(
         wandb_run.log(add_prefix("train/", train_metrics), step=runner_state.train_state.timesteps)
         if step % 10 == 0:
             test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-            print(f"Test metrics at step {step}: {test_metrics['returned_episode_returns']}")
+            logger.debug(
+                "Test metrics at step %s: %s", step, test_metrics["returned_episode_returns"]
+            )
             wandb_run.log(
                 add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
             )
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    print(f"Final test metrics: {test_metrics['returned_episode_returns']}")
+    logger.debug("Final test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_run.log(add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps)
 
     assert train_metrics is not None
