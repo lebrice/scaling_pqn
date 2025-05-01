@@ -506,7 +506,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
             mesh=mesh,
             in_specs=(PartitionSpec(), PartitionSpec("batch")),
             out_specs=RunnerState(
-                train_state=PartitionSpec("batch"),  # type: ignore
+                train_state=PartitionSpec(),  # type: ignore
                 memory_transitions=PartitionSpec("batch"),  # type: ignore
                 expl_state=PartitionSpec("batch"),  # type: ignore
                 rng=PartitionSpec("batch"),  # type: ignore
@@ -528,7 +528,8 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
                 axis_name="batch",
             ),
             mesh=mesh,
-            in_specs=(PartitionSpec("batch"), PartitionSpec("batch")),
+            # TODO: Wrong: The train-state should be the same across devices!
+            in_specs=(PartitionSpec(), PartitionSpec("batch")),
             out_specs=PartitionSpec(),
             check_rep=False,
         )(train_state, test_rngs)
@@ -540,8 +541,24 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
         runner_state, dp_train_metrics = shard_map(
             algo.update_step,
             mesh=mesh,
-            in_specs=(PartitionSpec("batch"), PartitionSpec()),
-            out_specs=(PartitionSpec("batch"), PartitionSpec("batch")),
+            in_specs=(
+                RunnerState(
+                    train_state=PartitionSpec(),  # type: ignore
+                    memory_transitions=PartitionSpec("batch"),  # type: ignore
+                    expl_state=PartitionSpec("batch"),  # type: ignore
+                    rng=PartitionSpec("batch"),  # type: ignore
+                ),
+                PartitionSpec(),
+            ),
+            out_specs=(
+                RunnerState(
+                    train_state=PartitionSpec(),  # type: ignore
+                    memory_transitions=PartitionSpec("batch"),  # type: ignore
+                    expl_state=PartitionSpec("batch"),  # type: ignore
+                    rng=PartitionSpec("batch"),  # type: ignore
+                ),
+                PartitionSpec("batch"),
+            ),
             check_rep=False,
         )(runner_state, step)
         train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")

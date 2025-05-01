@@ -180,9 +180,9 @@ class AlgoConfig:
     TEST_DURING_TRAINING: Static[bool] = False
 
     def __post_init__(self):
-        assert (
-            self.NUM_STEPS * self.NUM_ENVS
-        ) % self.NUM_MINIBATCHES == 0, "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+        assert (self.NUM_STEPS * self.NUM_ENVS) % self.NUM_MINIBATCHES == 0, (
+            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+        )
 
     @property
     def NUM_UPDATES(self) -> int:
@@ -470,7 +470,7 @@ class Baseline:
         # "Scan carry input and output got mismatched replication types
         #     [None, None, None, None, None, None, None]
         # and [{'batch', 'seed'}, None, None, None, None, None, None].
-        (expl_state, _env_rng_after_exploration), memory_transitions = jax.lax.scan(
+        (expl_state, env_rng_after_exploration), memory_transitions = jax.lax.scan(
             lambda expl_state_and_rng, _update_index: self._random_step(
                 expl_state_and_rng, _update_index, train_state=train_state
             ),
@@ -482,6 +482,9 @@ class Baseline:
             # unit_scale=env_steps_per_loop_iteration,
             # unit="Environment steps",
         )
+        # TODO: Trying to set the rng of the RunnerState that is returned to be different for each
+        # data-parallel worker
+        new_rng = env_rng_after_exploration
         # TODO: If we want to be really precise with the number of environment steps used,
         # The number of environment steps taken at this point isn't zero!
         # train_state = dataclasses.replace(
