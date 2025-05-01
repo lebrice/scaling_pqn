@@ -18,7 +18,7 @@ WANDB_MODE: "disabled" # set to online or offline to activate wandb
 ENTITY: ""
 PROJECT: ""
 
-log_level: 2
+log_level: 1
 
 hydra:
   run:

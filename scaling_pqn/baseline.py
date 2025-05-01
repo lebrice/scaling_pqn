@@ -395,7 +395,7 @@ class Baseline:
             rng = rng[0]
 
         runner_state = (
-            self.initial_state(rng, env_seed=rng) if runner_state is None else runner_state
+            self.initial_state(rng, env_rng=rng) if runner_state is None else runner_state
         )
 
         env_steps_per_update_step = self.config.NUM_ENVS * self.config.NUM_STEPS
@@ -407,7 +407,7 @@ class Baseline:
         # todo: should we shard_map here instead of around `train`?
         # Perhaps we'd get the progress bar and wandb logging to work then, no?
         total_updates = int(self.config.TOTAL_TIMESTEPS // env_steps_per_update_step)
-        runner_state, metrics = scan_with_progress(
+        runner_state, train_metrics = scan_with_progress(
             self.update_step,
             init=runner_state,
             xs=jnp.arange(current_update, total_updates),
@@ -420,12 +420,17 @@ class Baseline:
             unit="Environment steps",
             desc="Training...",
         )
+        test_seed = 42  # todo: put in config
+        test_metrics = self.get_test_metrics(
+            runner_state.train_state, rng=jax.random.key(test_seed)
+        )
+        return Results(
+            runner_state=runner_state, train_metrics=train_metrics, test_metrics=test_metrics
+        )
 
-        return Results(runner_state=runner_state, metrics=metrics)
-
-    def initial_state(self, rng: chex.PRNGKey, env_seed: chex.PRNGKey | None = None):
-        if env_seed is None:
-            env_seed = jax.random.fold_in(rng, 1)
+    def initial_state(self, rng: chex.PRNGKey, env_rng: chex.PRNGKey | None = None):
+        if env_rng is None:
+            env_rng = jax.random.fold_in(rng, 1)
         # jax.debug.print("Computing initial state with rng={} and env_seed={}", rng, env_seed)
 
         config = self.config
@@ -449,7 +454,7 @@ class Baseline:
         #     # test_env=test_env,
         #     # env_params=env_params,
         # )
-        initial_env_reset_key, initial_buffer_key = jax.random.split(env_seed)
+        initial_env_reset_key, initial_buffer_key = jax.random.split(env_rng)
 
         # rng, _rng = jax.random.split(rng)
         expl_state = ExplorationState.init(
