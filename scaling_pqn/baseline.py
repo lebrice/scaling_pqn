@@ -426,8 +426,7 @@ class Baseline:
     def initial_state(self, rng: chex.PRNGKey, env_seed: chex.PRNGKey | None = None):
         if env_seed is None:
             env_seed = jax.random.fold_in(rng, 1)
-        # FIXME: remove
-        jax.debug.print("Computing initial state with rng={} and env_seed={}", rng, env_seed)
+        # jax.debug.print("Computing initial state with rng={} and env_seed={}", rng, env_seed)
 
         config = self.config
         env = self.train_env
@@ -498,7 +497,7 @@ class Baseline:
         train_state: CustomTrainState,
         rng: chex.PRNGKey,
     ):
-        jax.debug.print("get_test_metrics with rng {}", rng)  # FIXME: remove
+        # jax.debug.print("get_test_metrics with rng {}", rng)
         config = self.config
         network = self.network
         test_env = self.test_env
@@ -687,9 +686,9 @@ class Baseline:
 
         This is the body of the "for loop" that is done in `train`.
         """
-        jax.debug.print(
-            "Update {} with runner_state.rng={}", _unused_update_index, runner_state.rng
-        )
+        # jax.debug.print(
+        #     "Update {} with runner_state.rng={}", _unused_update_index, runner_state.rng
+        # )
 
         # jax.debug.print("Update step {}", _unused_update_index)
         config = self.config
