@@ -12,6 +12,7 @@ jit: true
 
 SEED: 0
 NUM_SEEDS: 1
+data_parallel_devices: 1
 
 SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
 WANDB_MODE: "disabled" # set to online or offline to activate wandb

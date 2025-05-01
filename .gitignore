@@ -188,3 +188,4 @@ logs
 
 # NOTE: Leave this comment. There's a bug in hydra-auto-schema that adds stuff to the end here.
 scaling_pqn/configs/.schemas
+scaling_pqn/.schemas

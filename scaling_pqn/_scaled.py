@@ -237,7 +237,7 @@ class Config(TypedDict):
     TEST_NUM_STEPS: int
 
 
-@hydra.main(version_base=None, config_path="./configs", config_name="baseline")
+@hydra.main(version_base=None, config_path="./configs", config_name="scaled")
 def main(dict_config: omegaconf.DictConfig):
     _config_dict = OmegaConf.to_container(dict_config, resolve=True)
     assert isinstance(_config_dict, dict)
@@ -284,9 +284,9 @@ def main(dict_config: omegaconf.DictConfig):
     # https://github.com/EdanToledo/Stoix/blob/main/stoix/systems/q_learning/ff_qr_dqn.py
 
     # TODO: Add profiling hooks following https://docs.jax.dev/en/latest/profiling.html
-    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config["NUM_MINIBATCHES"] == 0, (
-        "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
-    )
+    assert (config["NUM_STEPS"] * config["NUM_ENVS"]) % config[
+        "NUM_MINIBATCHES"
+    ] == 0, "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
 
     # todo: Would like to remove this "optimistic resets" wrapper, since it would make the code much simpler
     # and give us explicit control over the vmapping of step/reset.

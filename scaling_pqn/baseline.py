@@ -180,9 +180,9 @@ class AlgoConfig:
     TEST_DURING_TRAINING: Static[bool] = False
 
     def __post_init__(self):
-        assert (self.NUM_STEPS * self.NUM_ENVS) % self.NUM_MINIBATCHES == 0, (
-            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
-        )
+        assert (
+            self.NUM_STEPS * self.NUM_ENVS
+        ) % self.NUM_MINIBATCHES == 0, "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
 
     @property
     def NUM_UPDATES(self) -> int:
