@@ -411,7 +411,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
             logger.debug("Test metrics at step %s: %s", test_metrics["returned_episode_returns"])
             wandb_log(
                 wandb_runs_grid,
-                add_prefix("test/", test_metrics),
+                jax.device_get(add_prefix("test/", test_metrics)),
                 step=runner_state.train_state.timesteps,
             )
 
