@@ -340,9 +340,9 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     wandb_runs_grid = [
         [
             wandb.init(reinit="create_new", config={"seed": seed, "test_seed": test_seed})
-            for _i, device_seeds in enumerate(seeds)
             for _j, seed in enumerate(device_seeds)
         ]
+        for _i, device_seeds in enumerate(seeds)
     ]
     rngs = jax.vmap(jax.vmap(jax.random.key))(seeds)
     test_rng = jax.random.key(test_seed)
