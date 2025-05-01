@@ -6,9 +6,9 @@ import jax.experimental.shard
 import jax.experimental.shard_map
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import PartitionSpec
-
 import wandb
+from jax.sharding import AxisType, PartitionSpec
+
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 
 
@@ -73,7 +73,7 @@ def main():
     mesh = jax.make_mesh(
         (jax.device_count() // data_parallel_devices, data_parallel_devices),
         axis_names=("seed", "batch"),
-        # axis_types=(AxisType.Explicit, AxisType.Explicit),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
     )
     actor_rngs = jax.vmap(jax.random.key)(seeds)
     env_rngs = jax.vmap(jax.random.split, in_axes=(0, None))(actor_rngs, data_parallel_devices)
@@ -91,6 +91,7 @@ def main():
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
         out_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),  # noqa
+        check_rep=False,
     )
 
     actors, envs = initial_state_fn(actor_rngs, env_rngs)
@@ -109,6 +110,7 @@ def main():
             (PartitionSpec("seed"), PartitionSpec("seed", "batch")),
             PartitionSpec("seed", "batch"),
         ),
+        check_rep=False,
     )
 
     if jax.process_index() == 0:
@@ -118,6 +120,7 @@ def main():
                 name=f"debug_{i}",
                 reinit="create_new",
                 config={"seed": seed},
+                mode="disabled",
             )
             for i, seed in enumerate(seeds)
         ]
@@ -135,22 +138,36 @@ def main():
 
         actors = actors.reshape((num_seeds,))
         assert envs.shape == (num_seeds, data_parallel_devices), envs.shape
-
+        actors_before = actors
+        envs_before = envs
         (actors, envs), outs = update_step_fn((actors, envs), step_index)
-        # todo: why are the shapes of actors_and_envs different than the inputs?
         print(f"Step {step_index} after: {jax.typeof(actors)=}")
         print(f"Step {step_index} after: {jax.typeof(envs)=}")
         print(f"Step {step_index} after: {jax.typeof(outs)=}")
+        assert isinstance(actors, jax.Array)
+        assert actors.shape == (num_seeds, 1)
+        actors = actors.squeeze(-1)
+        assert jax.typeof(actors) == jax.typeof(actors_before), (
+            jax.typeof(actors),
+            jax.typeof(actors_before),
+        )
+        assert jax.typeof(envs) == jax.typeof(envs_before), (
+            jax.typeof(envs),
+            jax.typeof(envs_before),
+        )
+        # todo: why are the shapes of actors_and_envs different than the inputs?
         assert actors.size == num_seeds
         assert envs.size == num_seeds * data_parallel_devices
 
-        assert actors.shape == (num_seeds, 1), actors.shape
-        assert envs.shape == (num_seeds, data_parallel_devices), envs.shape
+        average_outs = jax.lax.pmean(outs, axis_name="batch")
 
         for i, run in enumerate(runs):
-            (actor, env), out = jax.tree.map(operator.itemgetter(i), ((actors, envs), outs))
-            print(f"Seed#{i}: {actor=}, {env=}, {out=}")
-            run.log({"actor": actor, "env": env, "out": out}, step=step_index)
+            # Get the actor, envs, and average output for each seed
+            actor, envs, average_out = jax.tree.map(
+                operator.itemgetter(i), (actors, envs, average_outs)
+            )
+            print(f"Seed#{i}: {actor=}, {envs=}, {average_out=}")
+            run.log({"actor": actor, "envs": envs, "out": average_out}, step=step_index)
 
     if SLURM_ENV:
         jax.distributed.shutdown()

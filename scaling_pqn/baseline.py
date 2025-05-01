@@ -117,7 +117,7 @@ class Metrics(TypedDict):
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class RunnerState:
     train_state: CustomTrainState
-    memory_transitions: Transition  # (removed)
+    memory_transitions: Transition
     expl_state: ExplorationState
     # test_metrics: dict | None  # why is this in here?
     rng: chex.PRNGKey  # todo: remove to make more explicit?
@@ -193,10 +193,21 @@ class AlgoConfig:
     def NUM_UPDATES_DECAY(self) -> int:
         return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
 
-    def adjust_for_data_parallelism(self, data_parallel_devices: int) -> Self:
-        # IDEA: This method could be used to divide the NUM_ENVS, num_updates, or similar, to account for
-        # the fact that the update_step and initial_state are sharded across `data_parallel_devices`.
-        raise NotImplementedError("TODO")
+    # def adjust_for_data_parallelism(self, data_parallel_devices: int) -> Self:
+    #     # IDEA: This method could be used to divide the NUM_ENVS, num_updates, or similar, to account for
+    #     # the fact that the update_step and initial_state are sharded across `data_parallel_devices`.
+
+    def get_global_config_for_logging(self, data_parallel_devices: int) -> Self:
+        """Get the "global" config (with global num_envs, batch_size, etc) for wandb.init purposes.
+
+        This assumes that the config at `self.config` is the device-specific config.
+        """
+        # TODO: Do we want to change the learning rate or something?
+        return dataclasses.replace(
+            self,
+            NUM_ENVS=self.NUM_ENVS * data_parallel_devices,
+            TEST_NUM_ENVS=self.TEST_NUM_ENVS * data_parallel_devices,
+        )
 
 
 @register_dataclass
@@ -383,9 +394,6 @@ class Baseline:
             # shard-map does this, prevents us from doing jax.random.split with the value.
             rng = rng[0]
 
-        # jax.debug.visualize_array_sharding(
-        #     jax.device_put(rng, jax.NamedSharding(mesh, PartitionSpec("seed")))
-        # )
         runner_state = (
             self.initial_state(rng, env_seed=rng) if runner_state is None else runner_state
         )
@@ -398,14 +406,15 @@ class Baseline:
         current_update = runner_state.train_state.timesteps // env_steps_per_update_step
         # todo: should we shard_map here instead of around `train`?
         # Perhaps we'd get the progress bar and wandb logging to work then, no?
+        total_updates = int(self.config.TOTAL_TIMESTEPS // env_steps_per_update_step)
         runner_state, metrics = scan_with_progress(
             self.update_step,
             init=runner_state,
-            xs=jnp.arange(current_update, self.config.NUM_UPDATES),
-            length=self.config.NUM_UPDATES - current_update,
+            xs=jnp.arange(current_update, total_updates),
+            length=total_updates - current_update,
             # progress bar args:
             initial=current_update,
-            total=self.config.NUM_UPDATES,
+            total=total_updates,
             disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
             unit_scale=env_steps_per_update_step,
             unit="Environment steps",
@@ -426,14 +435,11 @@ class Baseline:
 
         # INIT NETWORK AND OPTIMIZER
 
-        rng, _rng = jax.random.split(rng)
-        train_state = self.create_agent(rng)
+        new_rng, agent_rng = jax.random.split(rng)
+        train_state = self.create_agent(agent_rng)
 
         # TRAINING LOOP
-
-        # rng, _rng = jax.random.split(rng)
-        test_metrics_key, initial_expl_key = jax.random.split(env_seed)
-        # todo: why do we run tests in the initial_state?
+        # NOTE: the original implementation would get initial test metrics here in initial_state.
         # test_metrics = self.get_test_metrics(
         #     train_state,
         #     test_metrics_key,
@@ -442,10 +448,11 @@ class Baseline:
         #     # test_env=test_env,
         #     # env_params=env_params,
         # )
+        initial_env_reset_key, initial_buffer_key = jax.random.split(env_seed)
 
         # rng, _rng = jax.random.split(rng)
         expl_state = ExplorationState.init(
-            env_key=initial_expl_key,
+            env_key=initial_env_reset_key,
             env=env,
             env_params=env_params,
             network=network,
@@ -453,33 +460,34 @@ class Baseline:
         )
 
         # step randomly to have the initial memory window
-        rng, _rng = jax.random.split(rng)
-
         # TODO: Issues here with sharding:
         # "Scan carry input and output got mismatched replication types
         #     [None, None, None, None, None, None, None]
         # and [{'batch', 'seed'}, None, None, None, None, None, None].
-        (expl_state, rng), memory_transitions = jax.lax.scan(
+        (expl_state, _env_rng_after_exploration), memory_transitions = jax.lax.scan(
             lambda expl_state_and_rng, _update_index: self._random_step(
                 expl_state_and_rng, _update_index, train_state=train_state
             ),
-            init=(expl_state, _rng),
-            xs=jnp.arange(config.MEMORY_WINDOW),
-            length=config.MEMORY_WINDOW,
+            init=(expl_state, initial_buffer_key),
+            xs=jnp.arange(config.NUM_STEPS + config.MEMORY_WINDOW),
+            length=(config.NUM_STEPS + config.MEMORY_WINDOW),
             # desc="Collecting initial random transitions",
             # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
             # unit_scale=env_steps_per_loop_iteration,
             # unit="Environment steps",
         )
+        # TODO: If we want to be really precise with the number of environment steps used,
+        # The number of environment steps taken at this point isn't zero!
+        # train_state = dataclasses.replace(
+        #     train_state, timesteps=config.NUM_STEPS + config.MEMORY_WINDOW
+        # )
 
-        # train
-        rng, _rng = jax.random.split(rng)
         return RunnerState(
             train_state=train_state,
             memory_transitions=memory_transitions,
             expl_state=expl_state,
             # test_metrics=test_metrics,
-            rng=_rng,
+            rng=new_rng,
         )
 
     # @jit
@@ -699,18 +707,22 @@ class Baseline:
             xs=jnp.arange(config.NUM_STEPS),
             length=config.NUM_STEPS,
         )
+        # NOTE: Also needs to take into account data parallelism.
+        env_steps_taken = config.NUM_STEPS * config.NUM_ENVS
+        if num_dp_devices := get_mesh_axis_size("batch"):
+            env_steps_taken *= num_dp_devices
+        # update timesteps count
+        train_state = train_state.replace(timesteps=train_state.timesteps + env_steps_taken)
 
-        train_state = train_state.replace(
-            timesteps=train_state.timesteps + config.NUM_STEPS * config.NUM_ENVS
-        )  # update timesteps count
-
-        # insert the transitions into the memory
+        # insert the new transitions into the memory
+        # There is always a total of config.NUM_ENVS + config.MEMORY_WINDOW transitions in the buffer.
         memory_transitions = jax.tree.map(
-            lambda old, new: jnp.concatenate([old[-config.MEMORY_WINDOW :], new], axis=0),
-            # lambda x, y: jnp.concatenate([x[config.NUM_STEPS :], y], axis=0),
+            lambda memory, current: jnp.concatenate([memory[config.NUM_ENVS :], current], axis=0),
             memory_transitions,
             transitions,
         )
+
+        assert config.MEMORY_WINDOW >= 0
 
         # NETWORKS UPDATE
         rng, _rng = jax.random.split(rng)
@@ -718,7 +730,7 @@ class Baseline:
             lambda train_state_and_rng, _epoch_index: self._learn_epoch(
                 train_state_and_rng,
                 _epoch_index,
-                memory_transitions=memory_transitions,
+                transitions=memory_transitions,
             ),
             init=(train_state, rng),
             xs=jnp.arange(config.NUM_EPOCHS),
@@ -771,7 +783,7 @@ class Baseline:
         carry: tuple[CustomTrainState, chex.PRNGKey],
         _unused_epoch_index: jax.Array,
         *,
-        memory_transitions: Transition,
+        transitions: Transition,
     ):
         config = self.config
         train_state, rng = carry
@@ -789,7 +801,7 @@ class Baseline:
         rng, _rng = jax.random.split(rng)
         minibatches = jax.tree_util.tree_map(
             lambda x: preprocess_transition(x, _rng),
-            memory_transitions,
+            transitions,
         )  # num_minibatches, num_steps+memory_window, batch_size/num_minbatches, ...
 
         rng, _rng = jax.random.split(rng)
@@ -1013,8 +1025,10 @@ class Baseline:
         lr = self.lr
         max_grad_norm = self.config.MAX_GRAD_NORM
 
-        obs = env.observation_space(env_params).sample(rng)
-        done = jnp.zeros((), dtype=bool)
+        observation_space = env.observation_space(env_params)
+        obs = observation_space.sample(rng)
+        done = jnp.zeros_like(obs, shape=(), dtype=bool)
+        # done = jnp.zeros((), dtype=bool)
         last_action = env.action_space(env_params).sample(rng)
         # (time_step, batch_size, obs_size)
         (obs, done, last_action) = jax.tree.map(
@@ -1029,6 +1043,8 @@ class Baseline:
         #     jnp.zeros((1, 1)),  # (time_step, batch size)
         # )  # (obs, dones, last_actions)
         init_hs = network.initialize_carry(1)  # (batch_size, hidden_dim)
+        # todo: shard_map errors in there:
+        # Exception: Scan carry input and output got mismatched replication types [None, None] and [{'batch'}, {'batch'}].
         network_variables = network.init(rng, init_hs, obs, done, last_action, train=False)
         tx = optax.chain(
             optax.clip_by_global_norm(max_grad_norm),
