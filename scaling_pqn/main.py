@@ -20,19 +20,19 @@ import rich.logging
 import rich.pretty
 import rich.syntax
 import tqdm
-import wandb
 import yaml
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
 from jax.sharding import AbstractMesh, AxisType, Mesh, PartitionSpec
 from omegaconf import OmegaConf
-from wandb.sdk.wandb_run import Run
 
+import wandb
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import SCRATCH, get_mesh_axis_size
+from wandb.sdk.wandb_run import Run
 
 logger = logging.getLogger(__name__)
 
@@ -483,7 +483,7 @@ def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
 
 
 def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
-    mesh = jax.make_mesh((jax.device_count(),), ("batch",), axis_types=(AxisType.Auto,))
+    mesh = jax.make_mesh((jax.device_count(),), ("batch",), axis_types=(AxisType.Explicit,))
     gen = jax.sharding.use_mesh(mesh)
     gen.__enter__()
     # divide the number of environments per device and re-wrap the environments.
@@ -506,10 +506,10 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
             mesh=mesh,
             in_specs=(PartitionSpec(), PartitionSpec("batch")),
             out_specs=RunnerState(
-                train_state=PartitionSpec(),  # type: ignore
+                train_state=PartitionSpec("batch"),  # type: ignore
                 memory_transitions=PartitionSpec("batch"),  # type: ignore
                 expl_state=PartitionSpec("batch"),  # type: ignore
-                rng=PartitionSpec(),  # type: ignore
+                rng=PartitionSpec("batch"),  # type: ignore
             ),
             check_rep=False,
         )(rng, env_rngs)
@@ -528,8 +528,8 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
                 axis_name="batch",
             ),
             mesh=mesh,
-            in_specs=(PartitionSpec(), PartitionSpec("batch")),
-            out_specs=PartitionSpec("batch"),
+            in_specs=(PartitionSpec("batch"), PartitionSpec("batch")),
+            out_specs=PartitionSpec(),
             check_rep=False,
         )(train_state, test_rngs)
         return test_metrics
