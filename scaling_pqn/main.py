@@ -13,7 +13,6 @@ from typing import Any
 import hydra
 import hydra_zen
 import jax
-import jax.experimental
 import jax.numpy as jnp
 import omegaconf
 import rich
@@ -22,7 +21,6 @@ import rich.pretty
 import rich.syntax
 import tqdm
 import wandb
-import wandb.sdk
 import yaml
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
@@ -240,6 +238,8 @@ def multiple_runs_vmap(algo: Baseline, config: Config) -> list[Results]:
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
 
+    assert jax.process_index() == 0
+
     wandb_runs = [
         wandb.init(reinit="create_new", config={"seed": seed, "test_seed": test_seed})
         for seed in seeds
@@ -283,7 +283,6 @@ def multiple_runs_vmap(algo: Baseline, config: Config) -> list[Results]:
     wandb_log(
         wandb_runs, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
     )
-
     stacked_results = Results(
         runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
     )
@@ -326,6 +325,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     seeds = (config.SEED + jnp.arange(config.NUM_SEEDS)).reshape((num_devices, seeds_per_device))
     # Use the same test seed for the evaluation across all runs.
     test_seed = config.SEED + 123
+    logger.info(f"Seeds in each device: {seeds}")
 
     wandb_runs_grid = [
         [
@@ -340,29 +340,65 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     runner_state = initial_state(rngs)
     assert isinstance(runner_state, RunnerState)
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    print(f"Initial test metrics: {test_metrics['returned_episode_returns']}")
+    logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
         wandb_runs_grid, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
     )
 
-    train_metrics = None
-    for step in _get_pbar(
-        algo.config,
-        current_timestep=runner_state.train_state.timesteps,
-        num_seeds=config.NUM_SEEDS,
-    ):
-        runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
-        assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
+    # Log at least every after each 5 % of the total number of updates
+    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+    num_iterations = (
+        algo.config.TOTAL_TIMESTEPS - runner_state.train_state.timesteps.flatten()[0].item()  # type: ignore
+    ) // steps_per_iter
+    logger.info(f"Total number of iterations left to do: {num_iterations}")
+    log_interval = min(0.05 * num_iterations, 1000)
+    logger.info(
+        f"Logging every {log_interval} iterations (every {log_interval * steps_per_iter} env steps)."
+    )
 
+    train_metrics = None
+    for step in (
+        pbar := _get_pbar(
+            algo.config,
+            current_timestep=runner_state.train_state.timesteps,
+            num_seeds=config.NUM_SEEDS,
+        )
+    ):
+        start = time.time()
+        runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
+        runner_state = jax.block_until_ready(runner_state)
+        dt = time.time() - start
         wandb_log(
             wandb_runs_grid,
-            add_prefix("train/", train_metrics),
+            {"train/steps_per_second": pbar.unit_scale / dt},
             step=runner_state.train_state.timesteps,
+            unstack=False,
         )
+        assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
 
-        if step % 10 == 0:
+        if step % log_interval == 0:
+            wandb_log(
+                wandb_runs_grid,
+                add_prefix("train/", train_metrics),
+                step=runner_state.train_state.timesteps,
+            )
+            start = time.time()
             test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-            print(f"Test metrics at step {step}: {test_metrics['returned_episode_returns']}")
+            test_metrics = jax.block_until_ready(test_metrics)
+            dt = time.time() - start
+            test_steps = (
+                algo.config.TEST_NUM_ENVS
+                * algo.config.TEST_NUM_STEPS
+                * config.data_parallel_devices
+            )
+            wandb_log(
+                wandb_runs_grid,
+                {"test/steps_per_second": test_steps / dt},
+                step=runner_state.train_state.timesteps,
+                unstack=False,
+            )
+
+            logger.debug("Test metrics at step %s: %s", test_metrics["returned_episode_returns"])
             wandb_log(
                 wandb_runs_grid,
                 add_prefix("test/", test_metrics),
@@ -372,7 +408,8 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
     assert train_metrics is not None
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    print(f"Final Test metrics: {test_metrics['returned_episode_returns']}")
+    logger.info("Final test metrics: %s", test_metrics["returned_episode_returns"])
+
     wandb_log(
         wandb_runs_grid, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
     )
@@ -398,24 +435,33 @@ def run_multiple_seeds_in_grid_shard_map(algo: Baseline, config: Config) -> list
 RunSequence = Sequence[Run] | Sequence["RunSequence"]
 
 
-def wandb_log(wandb_run: Run | RunSequence, metrics: Any, step: int | jax.Array):
+def wandb_log(
+    wandb_run: Run | RunSequence,
+    metrics: Any,
+    step: int | jax.Array,
+    unstack: bool = True,
+):
     """Log metrics to wandb.
 
     Doesn't work under jax.jit (intentionally so).
     """
     if isinstance(step, jax.Array):
         # Assume it's the same timestep for all runs, otherwise things might be tricky.
-        step = step.flatten()[0].item()
+        step = step.item() if step.ndim == 0 else step.flatten()[0].item()
     assert isinstance(step, int)
 
     if not isinstance(wandb_run, Sequence):
-        # Base case: single run.
+        # Base case: single run, single metric.
         wandb_run.log(metrics, step=step)
     else:
         for i, wandb_run in enumerate(wandb_run):
-            metrics_i = jax.tree.map(operator.itemgetter(i), metrics)
+            if unstack:
+                metrics_i = jax.tree.map(operator.itemgetter(i), metrics)
+            else:
+                # log the same metric in all runs.
+                metrics_i = metrics
             # Recurse
-            wandb_log(wandb_run, metrics_i, step)
+            wandb_log(wandb_run, metrics_i, step, unstack=unstack)
 
 
 def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
@@ -524,7 +570,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
 
     runner_state = initial_state(jax.random.key(config.SEED))
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    print(f"Initial test metrics: {test_metrics['returned_episode_returns']}")
+    logger.info("Initial test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
         wandb_run, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
     )
@@ -535,13 +581,19 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
         wandb_run.log(add_prefix("train/", train_metrics), step=runner_state.train_state.timesteps)
         if step % 10 == 0:
             test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+            logger.debug(
+                "Test metrics at step %s: %s",
+                runner_state.train_state.timesteps,
+                test_metrics["returned_episode_returns"],
+            )
+
             wandb_run.log(
                 add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
             )
     assert train_metrics is not None
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    print(f"Final test metrics: {test_metrics['returned_episode_returns']}")
+    logger.info("Final test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
         wandb_run, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
     )

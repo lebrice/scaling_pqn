@@ -1,4 +1,5 @@
 import operator
+from collections.abc import Callable
 
 import jax
 import jax.experimental
@@ -63,7 +64,7 @@ def main():
     if SLURM_ENV:
         jax.distributed.initialize()
     base_seed = 42
-    num_seeds = 5
+    num_seeds = 4
 
     data_parallel_devices = min(jax.device_count(), 2)
 
@@ -75,6 +76,7 @@ def main():
         axis_names=("seed", "batch"),
         axis_types=(AxisType.Explicit, AxisType.Explicit),
     )
+    jax.sharding.set_mesh(mesh)
     actor_rngs = jax.vmap(jax.random.key)(seeds)
     env_rngs = jax.vmap(jax.random.split, in_axes=(0, None))(actor_rngs, data_parallel_devices)
     print(f"{actor_rngs.shape=}")
@@ -91,12 +93,24 @@ def main():
         mesh=mesh,
         in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
         out_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),  # noqa
-        check_rep=False,
+        check_rep=True,
     )
 
     actors, envs = initial_state_fn(actor_rngs, env_rngs)
     print(f"{jax.typeof(actors)=}")
     print(f"{jax.typeof(envs)=}")
+
+    def _dist_update_step(
+        fn: Callable,
+    ):
+        def _fn(*args, **kwargs):
+            actor_and_envs, outs = fn(*args, **kwargs)
+            return actor_and_envs, jax.lax.pmean(outs, axis_name="batch")
+
+        return _fn
+        # # actor_and_envs = jax.tree_map(lambda x: x[0], actor_and_envs)
+        # actors_and_envs, outs = update_step(actor_and_envs, step)
+        # return actors_and_envs, jax.lax.pmean(outs, axis_name="batch")
 
     update_step_fn = jax.experimental.shard_map.shard_map(
         jax.vmap(
@@ -108,9 +122,9 @@ def main():
         in_specs=((PartitionSpec("seed"), PartitionSpec("seed", "batch")), PartitionSpec()),
         out_specs=(
             (PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-            PartitionSpec("seed", "batch"),
+            PartitionSpec("seed"),
         ),
-        check_rep=False,
+        check_rep=True,
     )
 
     if jax.process_index() == 0:
@@ -120,7 +134,7 @@ def main():
                 name=f"debug_{i}",
                 reinit="create_new",
                 config={"seed": seed},
-                mode="disabled",
+                # mode="disabled",
             )
             for i, seed in enumerate(seeds)
         ]
@@ -158,16 +172,15 @@ def main():
         # todo: why are the shapes of actors_and_envs different than the inputs?
         assert actors.size == num_seeds
         assert envs.size == num_seeds * data_parallel_devices
-
+        # average_outs = outs.squeeze(-1)
         average_outs = jax.lax.pmean(outs, axis_name="batch")
 
         for i, run in enumerate(runs):
             # Get the actor, envs, and average output for each seed
-            actor, envs, average_out = jax.tree.map(
-                operator.itemgetter(i), (actors, envs, average_outs)
-            )
+            actor, envs = jax.tree.map(operator.itemgetter(i), (actors, envs))
+            average_out = average_outs[i]
             print(f"Seed#{i}: {actor=}, {envs=}, {average_out=}")
-            run.log({"actor": actor, "envs": envs, "out": average_out}, step=step_index)
+            run.log({"actor": actor, "envs": envs, "out": average_outs}, step=step_index)
 
     if SLURM_ENV:
         jax.distributed.shutdown()
