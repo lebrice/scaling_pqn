@@ -628,17 +628,19 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
 
     # todo: this has to log the config before data parallelism.
     scaled_algo_config = algo.config.get_global_config_for_logging(data_parallel_devices=mesh.size)
-    wandb_run = wandb.init(
-        project="jax_distributed_debug",
-        reinit="create_new",
-        config={
-            "seed": config.SEED,
-            "test_seed": test_seed,
-            "algo": {
-                # todo: unpack the algo config properly.
-                "NUM_ENVS": scaled_algo_config.NUM_ENVS,
-            },
-        },
+    wandb_run = wandb_init(
+        config=(
+            config_dict
+            | {
+                "seed": config.SEED,
+                "test_seed": test_seed,
+                "algo": config_dict["algo"]
+                | {
+                    "NUM_ENVS": scaled_algo_config.NUM_ENVS,
+                    "TEST_NUM_ENVS": scaled_algo_config.TEST_NUM_ENVS,
+                },
+            }
+        )
     )
     # *NOT* the same as before, since we *don't* divide up the environments between devices.
     steps_per_iter = scaled_algo_config.NUM_ENVS * scaled_algo_config.NUM_STEPS
