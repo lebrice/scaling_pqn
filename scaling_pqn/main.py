@@ -104,14 +104,14 @@ def main(dict_config: omegaconf.DictConfig):
         print("Config:")
         rich.print(rich.syntax.Syntax(yaml.dump(config_dict), lexer="yaml"))
 
-    results = time_fn(main_loop)(algo, config)
+    results = time_fn(main_loop)(algo, config, config_dict)
 
     jax.distributed.shutdown()
     # todo: return a metric for HPO plugins to work with? What about when using vmap?
     return results
 
 
-def main_loop(algo: Baseline, config: Config) -> list[Results]:
+def main_loop(algo: Baseline, config: Config, dict_config: dict) -> list[Results]:
     print("Starting.")
     logger.info(f"Config: {config}")
     logger.info(f"Algo: {algo}")
@@ -150,7 +150,7 @@ def main_loop(algo: Baseline, config: Config) -> list[Results]:
     # Multiple seeds to run.
     if config.data_parallel_devices == 1:
         # Each run fits within one device.
-        return run_multiple_seeds_in_grid(algo, config)
+        return run_multiple_seeds_in_grid(algo, config, config_dict=dict_config)
 
     # Each run needs multiple devices.
     assert jax.device_count() % config.data_parallel_devices == 0, (
@@ -299,7 +299,7 @@ def multiple_runs_vmap(algo: Baseline, config: Config) -> list[Results]:
     return [jax.tree.map(operator.itemgetter(i), stacked_results) for i in range(config.NUM_SEEDS)]
 
 
-def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
+def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict) -> list[Results]:
     """Use jax.pmap + jax.vmap to run multiple training runs in parallel on each device.
 
     This uses all (local?) GPUs, where each GPU runs multiple training runs in parallel.
@@ -339,10 +339,19 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config) -> list[Results]:
 
     wandb_runs_grid = [
         [
-            wandb.init(reinit="create_new", config={"seed": seed, "test_seed": test_seed})
-            for _j, seed in enumerate(device_seeds)
+            wandb.init(
+                name=f"{os.environ['SLURM_JOB_ID']}_{i}_{j}",
+                group=os.environ["SLURM_JOB_ID"],
+                reinit="create_new",
+                config=(
+                    config_dict
+                    | {"SEED": seed, "test_seed": test_seed}
+                    | {k: v for k, v in os.environ.items() if k.startswith("SLURM")}
+                ),
+            )
+            for j, seed in enumerate(device_seeds)
         ]
-        for _i, device_seeds in enumerate(seeds)
+        for i, device_seeds in enumerate(seeds)
     ]
     rngs = jax.vmap(jax.vmap(jax.random.key))(seeds)
     test_rng = jax.random.key(test_seed)
