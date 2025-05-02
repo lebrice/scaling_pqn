@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 import functools
 import logging
@@ -65,6 +66,7 @@ auto_schema_plugin.config = auto_schema_plugin.AutoSchemaPluginConfig(
     schemas_dir=Path(__file__).parent / "configs" / ".schemas",
     # quiet=False,
     verbose=True,
+    disable=True,
     # repo_root=Path(__file__).parent.parent, # todo: Add this or a param to control the vscode settings.json file location.
 )
 
@@ -87,16 +89,14 @@ def main(dict_config: omegaconf.DictConfig):
         # doesn't quite work in Jax.
         _task_gpus = list(range(SLURM_ENV.gpus_per_task))
         jax.distributed.initialize(local_device_ids=_task_gpus)
-    else:
-        setup_logging(0, 1, log_level)
+
+    setup_logging(jax.process_index(), jax.process_count(), log_level)
+    logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
 
     # TODO: This is the config dict that should be logged to wandb.
     # Need to pass this to the `wandb.init` call(s) somehow.
     config_dict = OmegaConf.to_container(dict_config, resolve=True)
     assert isinstance(config_dict, dict)
-
-    config: Config = hydra_zen.instantiate(config_dict)
-    algo = config.instantiate_algo()
 
     if jax.process_index() == 0:
         if SLURM_ENV:
@@ -105,53 +105,53 @@ def main(dict_config: omegaconf.DictConfig):
         print("Config:")
         rich.print(rich.syntax.Syntax(yaml.dump(config_dict), lexer="yaml"))
 
-    results = time_fn(main_loop)(algo, config, config_dict)
+    results = time_fn(main_loop)(config_dict)
 
     jax.distributed.shutdown()
     # todo: return a metric for HPO plugins to work with? What about when using vmap?
     return results
 
 
-def main_loop(algo: Baseline, config: Config, dict_config: dict) -> list[Results]:
+def main_loop(config_dict: dict) -> list[Results]:
     print("Starting.")
-    logger.info(f"Config: {config}")
-    logger.info(f"Algo: {algo}")
-    logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
+    config: Config = hydra_zen.instantiate(config_dict)
 
     # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
     data_parallel_devices = config.data_parallel_devices
 
     if (
         config.NUM_SEEDS == 1
-        and (n_devices := jax.device_count()) > 1
+        and (_n_devices := jax.device_count()) > 1
         and data_parallel_devices == 1
     ):
         warnings.warn(
             UserWarning(
-                f"NUM_SEEDS is set to 1, and there are {n_devices} devices available. "
-                f"Turning on data parallelism with {n_devices} devices.\n"
+                f"NUM_SEEDS is set to 1, and there are {_n_devices} devices available. "
+                f"Turning on data parallelism with {_n_devices} devices.\n"
                 f"Please consider either:\n"
-                f"  1) setting NUM_SEEDS to a multiple of {n_devices} so that each device\n"
+                f"  1) setting NUM_SEEDS to a multiple of {_n_devices} so that each device\n"
                 f"     is used for at least one run, OR:\n"
-                f"  2) setting `data_parallel_devices` to {n_devices} to use all devices\n"
+                f"  2) setting `data_parallel_devices` to {_n_devices} to use all devices\n"
                 f"     for a single data-parallel training run."
             )
         )
-        config = dataclasses.replace(config, data_parallel_devices=n_devices)
+        config = dataclasses.replace(config, data_parallel_devices=_n_devices)
 
-    logger.info("Starting to create the training functions.")
     assert config.NUM_SEEDS >= 1
     assert 1 <= config.data_parallel_devices <= jax.device_count()
+    assert jax.device_count() % config.data_parallel_devices == 0
+
+    algo = config.instantiate_algo()
 
     if config.NUM_SEEDS == 1:
         if config.data_parallel_devices == 1:
-            return [single_run(algo, config)]
-        return [single_data_parallel_run_shard_map(algo, config)]
+            return [single_run(algo, config, config_dict)]
+        return [single_data_parallel_run_shard_map(algo, config, config_dict)]
 
     # Multiple seeds to run.
     if config.data_parallel_devices == 1:
         # Each run fits within one device.
-        return run_multiple_seeds_in_grid(algo, config, config_dict=dict_config)
+        return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
 
     # Each run needs multiple devices.
     assert jax.device_count() % config.data_parallel_devices == 0, (
@@ -162,15 +162,16 @@ def main_loop(algo: Baseline, config: Config, dict_config: dict) -> list[Results
     mesh = jax.make_mesh(
         (jax.device_count() // config.data_parallel_devices, config.data_parallel_devices),
         ("seed", "batch"),
-        axis_types=(AxisType.Auto, AxisType.Auto),  # todo: not sure what impact this has.
+        axis_types=(AxisType.Explicit, AxisType.Explicit),  # todo: not sure what impact this has.
     )
-    with mesh:
+    with jax.sharding.use_mesh(mesh):
         return run_multiple_seeds_in_grid_shard_map(algo, config)
 
 
 def single_run(
     algo: Baseline,
     config: Config,
+    config_dict: dict,
 ):
     # Base case: Simple, single-seed, single-device run:
     initial_state = algo.initial_state
@@ -186,9 +187,8 @@ def single_run(
     rng = jax.random.key(config.SEED)
     test_rng = jax.random.key(test_seed)
 
-    wandb_run = wandb.init(
-        reinit="create_new",
-        config={"seed": config.SEED, "test_seed": test_seed},
+    wandb_run = wandb_init(
+        config=config_dict | {"seed": config.SEED, "test_seed": test_seed},
     )
 
     # todo: Add checkpointing and resuming from a checkpoint.
@@ -226,7 +226,9 @@ def single_run(
     )
 
 
-def multiple_runs_vmap(algo: Baseline, config: Config) -> list[Results]:
+def multiple_runs_vmap(
+    algo: Baseline, config: Config, config_dict: dict[str, Any]
+) -> list[Results]:
     """Use jax.vmap to run multiple training runs in parallel, each with a different random seed.
 
     This uses one GPU.
@@ -252,8 +254,7 @@ def multiple_runs_vmap(algo: Baseline, config: Config) -> list[Results]:
     assert jax.process_index() == 0
 
     wandb_runs = [
-        wandb.init(reinit="create_new", config={"seed": seed, "test_seed": test_seed})
-        for seed in seeds
+        wandb_init(config=config_dict | {"seed": seed, "test_seed": test_seed}) for seed in seeds
     ]
     rngs = jax.vmap(jax.random.key)(seeds)
     test_rng = jax.random.key(test_seed)
@@ -343,16 +344,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
 
     wandb_runs_grid = [
         [
-            wandb.init(
-                name=f"{os.environ['SLURM_JOB_ID']}_{i}_{j}",
-                group=os.environ["SLURM_JOB_ID"],
-                reinit="create_new",
-                config=(
-                    config_dict
-                    | {"SEED": seed, "test_seed": test_seed}
-                    | {k: v for k, v in os.environ.items() if k.startswith("SLURM")}
-                ),
-            )
+            wandb_init(i=i, j=j, config=config_dict | {"seed": seed, "test_seed": test_seed})
             for j, seed in enumerate(device_seeds)
         ]
         for i, device_seeds in enumerate(seeds)
@@ -455,6 +447,30 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     ]
 
 
+def wandb_init[**P, OutT](
+    _fn: Callable[P, OutT] = wandb.init,
+    /,
+    i: int | None = None,
+    j: int | None = None,
+    extra_config: dict[str, Any] | None = None,
+    *args: P.args,
+    **kwargs: P.kwargs,
+):
+    kwargs = dict(copy.deepcopy(kwargs))
+    config: dict[str, Any] = kwargs.pop("config", {})
+    if "SLURM_JOB_ID" in os.environ:
+        name = kwargs.get("name", os.environ["SLURM_JOB_ID"])
+        name_with_suffixes = (
+            name + (f"_{i}" if i is not None else "") + (f"_{j}" if j is not None else "")
+        )
+        kwargs["name"] = name_with_suffixes
+        kwargs["group"] = os.environ["SLURM_JOB_ID"]
+        config.update({k: v for k, v in os.environ.items() if k.startswith("SLURM")})
+    config.update(extra_config or {})
+    kwargs["reinit"] = "create_new"
+    return _fn(**kwargs, config=config | (extra_config or {}))
+
+
 def run_multiple_seeds_in_grid_shard_map(algo: Baseline, config: Config) -> list[Results]:
     """Use jax.shard_map (+ jax.vmap?) to run multiple training runs in parallel on each device.
 
@@ -503,8 +519,9 @@ def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
     return {f"{prefix}{k}": v for k, v in d.items()}
 
 
-def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
+def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_dict: dict):
     mesh = jax.make_mesh((jax.device_count(),), ("batch",), axis_types=(AxisType.Explicit,))
+    logger.info(f"Running a single seed across a mesh devices of size {mesh.shape}.")
     gen = jax.sharding.use_mesh(mesh)
     gen.__enter__()
     # divide the number of environments per device and re-wrap the environments.
@@ -662,8 +679,10 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
                 test_metrics["returned_episode_returns"],
             )
 
-            wandb_run.log(
-                add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
+            wandb_log(
+                wandb_run,
+                jax.device_get(add_prefix("test/", test_metrics)),
+                step=runner_state.train_state.timesteps,
             )
     assert train_metrics is not None
 
