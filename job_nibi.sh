@@ -8,15 +8,13 @@
 
 set -eof pipefail
 
-
+# TODO: Doesn't work with multiple nodes because /tmp/scaling_pqn is only created on the first node.
 # Prevents changes in the python files from messing up future jobs.
 repo="$HOME/repos/scaling_pqn" # could also use the current directory.
 dest="${SLURM_TMPDIR:-/tmp}/$(basename "$repo")"
 if [[ -n "$GIT_COMMIT" ]]; then
-    git clone "$repo" "$dest"
     echo "Checking out commit $GIT_COMMIT"
-    cd "$dest"
-    git checkout $GIT_COMMIT
+    srun --ntasks-per-node=1 bash -c "git clone \"$repo\" \"$dest\" && cd \"$dest\" && git checkout $GIT_COMMIT"
 elif [[ -n "$(git -C $repo status --porcelain)" ]]; then
     echo "Warning: GIT_COMMIT is not set and the current repo at $repo has uncommitted changes."
     echo "This may cause future jobs to fail or produce inconsistent results!"
@@ -36,4 +34,4 @@ mkdir -p "$WANDB_DIR"
 # Note: could potentially affect jax.distributed.initialize (according
 # to the warning that appears when it is used).
 # module load httpproxy/1.0
-srun uv run --offline --frozen "$@"
+srun --chdir="$dest" uv run --offline --frozen "$@"
