@@ -370,7 +370,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     num_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
     logger.info(f"Total number of iterations left to do: {num_iterations}")
 
-    log_interval = min(math.ceil(0.01 * num_iterations), 10)
+    log_interval = min(math.ceil(0.01 * num_iterations), 100)
     test_interval = min(math.ceil(0.05 * num_iterations), 1000)
     logger.info(
         f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
