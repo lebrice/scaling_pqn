@@ -358,6 +358,8 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
 
     runner_state = initial_state(rngs)
     assert isinstance(runner_state, RunnerState)
+    assert isinstance(runner_state.train_state.timesteps, jax.Array)
+    current_timestep = runner_state.train_state.timesteps.flatten()[0].item()
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
@@ -367,9 +369,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     )
     # Log at least every after each 5 % of the total number of updates
     steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
-    num_iterations = (
-        algo.config.TOTAL_TIMESTEPS - runner_state.train_state.timesteps.flatten()[0].item()  # type: ignore
-    ) // steps_per_iter
+    num_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
     logger.info(f"Total number of iterations left to do: {num_iterations}")
     log_interval = min(0.05 * num_iterations, 1000)
     logger.info(
