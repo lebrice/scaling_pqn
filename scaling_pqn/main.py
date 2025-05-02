@@ -20,19 +20,19 @@ import rich.logging
 import rich.pretty
 import rich.syntax
 import tqdm
+import wandb
 import yaml
 from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
 from jax.sharding import AbstractMesh, AxisType, Mesh, PartitionSpec
 from omegaconf import OmegaConf
+from wandb.sdk.wandb_run import Run
 
-import wandb
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Results, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import SCRATCH, get_mesh_axis_size
-from wandb.sdk.wandb_run import Run
 
 logger = logging.getLogger(__name__)
 
@@ -603,19 +603,36 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
         },
     )
     # *NOT* the same as before, since we *don't* divide up the environments between devices.
-    # steps_per_update = scaled_algo_config.NUM_ENVS * scaled_algo_config.NUM_STEPS
+    steps_per_iter = scaled_algo_config.NUM_ENVS * scaled_algo_config.NUM_STEPS
 
     runner_state = initial_state(jax.random.key(config.SEED))
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.info("Initial test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
-        wandb_run, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
+        wandb_run,
+        jax.device_get(add_prefix("test/", test_metrics)),
+        step=runner_state.train_state.timesteps,
     )
 
     train_metrics = None
     for step in _get_pbar(scaled_algo_config, current_timestep=runner_state.train_state.timesteps):
+        start = time.time()
         runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
-        wandb_run.log(add_prefix("train/", train_metrics), step=runner_state.train_state.timesteps)
+        assert isinstance(runner_state, RunnerState)
+        runner_state = jax.block_until_ready(runner_state)
+        dt = time.time() - start
+        wandb_log(
+            wandb_run,
+            {"train/steps_per_second": steps_per_iter / dt},
+            step=runner_state.train_state.timesteps,
+            unstack=False,
+        )
+
+        wandb_log(
+            wandb_run,
+            jax.device_get(add_prefix("train/", train_metrics)),
+            step=runner_state.train_state.timesteps,
+        )
         if step % 10 == 0:
             test_metrics = get_test_metrics(runner_state.train_state, test_rng)
             logger.debug(
@@ -632,7 +649,9 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.info("Final test metrics: %s", test_metrics["returned_episode_returns"])
     wandb_log(
-        wandb_run, add_prefix("test/", test_metrics), step=runner_state.train_state.timesteps
+        wandb_run,
+        jax.device_get(add_prefix("test/", test_metrics)),
+        step=runner_state.train_state.timesteps,
     )
 
     gen.__exit__(None, None, None)
