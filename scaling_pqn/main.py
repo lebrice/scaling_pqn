@@ -538,8 +538,15 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
     def update_step(
         runner_state: RunnerState, step: jax.Array
     ) -> tuple[RunnerState, dict[str, jax.Array]]:
-        runner_state, dp_train_metrics = shard_map(
-            algo.update_step,
+        def _vmapped_update_step(runner_states, _step):
+            runner_state, dp_train_metrics = jax.vmap(algo.update_step, in_axes=(0, None))(
+                runner_states, _step
+            )
+            train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")
+            return runner_state, train_metrics
+
+        runner_state, train_metrics = shard_map(
+            _vmapped_update_step,
             mesh=mesh,
             in_specs=(
                 RunnerState(
@@ -557,11 +564,11 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config):
                     expl_state=PartitionSpec("batch"),  # type: ignore
                     rng=PartitionSpec("batch"),  # type: ignore
                 ),
-                PartitionSpec("batch"),
+                PartitionSpec(),
             ),
             check_rep=False,
         )(runner_state, step)
-        train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")
+        # train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")
         # todo: Need to double-check that the `runner_state.train_state` is identical across devices,
         # only because we pmean the grads and batch_stats in learn_phase
         return runner_state, train_metrics
