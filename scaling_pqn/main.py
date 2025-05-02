@@ -653,6 +653,26 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         jax.device_get(add_prefix("test/", test_metrics)),
         step=runner_state.train_state.timesteps,
     )
+    assert isinstance(runner_state.train_state.timesteps, jax.Array)
+    current_timestep = runner_state.train_state.timesteps
+    current_timestep = (
+        current_timestep.item()
+        if current_timestep.ndim == 0
+        else current_timestep.flatten()[0].item()
+    )
+    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+
+    num_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
+    logger.info(f"Total number of iterations left to do: {num_iterations}")
+
+    log_interval = min(math.ceil(0.01 * num_iterations), 100)
+    test_interval = min(math.ceil(0.05 * num_iterations), 1000)
+    logger.info(
+        f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
+    )
+    logger.info(
+        f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
+    )
 
     train_metrics = None
     for step in _get_pbar(scaled_algo_config, current_timestep=runner_state.train_state.timesteps):
@@ -667,13 +687,13 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             step=runner_state.train_state.timesteps,
             unstack=False,
         )
-
-        wandb_log(
-            wandb_run,
-            jax.device_get(add_prefix("train/", train_metrics)),
-            step=runner_state.train_state.timesteps,
-        )
-        if step % 10 == 0:
+        if step % log_interval == 0:
+            wandb_log(
+                wandb_run,
+                jax.device_get(add_prefix("train/", train_metrics)),
+                step=runner_state.train_state.timesteps,
+            )
+        if step % test_interval == 0:
             test_metrics = get_test_metrics(runner_state.train_state, test_rng)
             logger.debug(
                 "Test metrics at step %s: %s",
