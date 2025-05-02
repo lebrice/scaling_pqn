@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import math
 import operator
 import os
 import sys
@@ -304,6 +305,9 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
 
     This uses all (local?) GPUs, where each GPU runs multiple training runs in parallel.
     """
+    # For simplicity, assuming for now that this is being run as the only task that controls all gpus of a node.
+    assert jax.process_index() == 0 and jax.process_count() == 1
+
     num_devices = jax.device_count()
     seeds_per_device = config.NUM_SEEDS // jax.device_count()
     assert seeds_per_device >= 1
@@ -368,12 +372,19 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
         step=runner_state.train_state.timesteps,
     )
     # Log at least every after each 5 % of the total number of updates
+    # note, here `data_parallel_devices` is actually assumed to be 1.
     steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+
     num_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
     logger.info(f"Total number of iterations left to do: {num_iterations}")
-    log_interval = min(0.05 * num_iterations, 1000)
+
+    log_interval = min(math.ceil(0.01 * num_iterations), 10)
+    test_interval = min(math.ceil(0.05 * num_iterations), 1000)
     logger.info(
-        f"Logging every {log_interval} iterations (every {log_interval * steps_per_iter} env steps)."
+        f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
+    )
+    logger.info(
+        f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
     )
 
     train_metrics = None
@@ -384,8 +395,8 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     ):
         start = time.time()
         runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
-        assert isinstance(runner_state, RunnerState)
         runner_state = jax.block_until_ready(runner_state)
+        assert isinstance(runner_state, RunnerState)
         dt = time.time() - start
         wandb_log(
             wandb_runs_grid,
@@ -401,6 +412,8 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
                 jax.device_get(add_prefix("train/", train_metrics)),
                 step=runner_state.train_state.timesteps,
             )
+
+        if step % test_interval == 0:
             start = time.time()
             test_metrics = get_test_metrics(runner_state.train_state, test_rng)
             test_metrics = jax.block_until_ready(test_metrics)
@@ -416,7 +429,6 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
                 step=runner_state.train_state.timesteps,
                 unstack=False,
             )
-
             logger.debug("Test metrics at step %s: %s", test_metrics["returned_episode_returns"])
             wandb_log(
                 wandb_runs_grid,
