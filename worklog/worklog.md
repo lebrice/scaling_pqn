@@ -50,4 +50,9 @@ Support for running multiple seeds at once isn't there yet. There are issues aro
 Other todos:
 
 - Need to make sure that the train-state portion of the runner_state is the same across replicas.
--
+
+
+
+# 2025-05-02
+
+- Logging to wandb with a grid of runs (vmapped) finally works!!

@@ -31,6 +31,9 @@ export JAX_TRACEBACK_FILTERING=off
 # Disable gpu mem pre-allocation so we can see how much we're using in wandb.
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
+export WANDB_DIR="$SCRATCH/wandb"
+mkdir -p "$WANDB_DIR"
+
 # Note: could potentially affect jax.distributed.initialize (according
 # to the warning that appears when it is used).
 # module load httpproxy/1.0
