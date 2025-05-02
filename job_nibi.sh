@@ -12,9 +12,20 @@ set -eof pipefail
 # Prevents changes in the python files from messing up future jobs.
 repo="$HOME/repos/scaling_pqn" # could also use the current directory.
 dest="${SLURM_TMPDIR:-/tmp}/$(basename "$repo")"
-if [[ -n "$GIT_COMMIT" ]]; then
+# IF $SLURM_JOB_NUM_NODES > 1, skip this:
+if [[ $SLURM_JOB_NUM_NODES -gt 1 ]]; then
+    echo "Warning: Using the repo as the job workdir because this job is running on multiple nodes."
+    # echo "Checking out commit $GIT_COMMIT"
+    # git checkout $GIT_COMMIT
+    # idea:
+    # srun --ntasks-per-node=1 bash -c "git clone \"$repo\" \"$dest\" && cd \"$dest\" && git checkout $GIT_COMMIT"
+    # and `srun --chdir="$dest"` later.
+    # Other idea: use $SCRATCH/repo and do the same as below. However multiple jobs might interfere with each other.
+elif [[ -n "$GIT_COMMIT" ]]; then
     echo "Checking out commit $GIT_COMMIT"
-    srun --ntasks-per-node=1 bash -c "git clone \"$repo\" \"$dest\" && cd \"$dest\" && git checkout $GIT_COMMIT"
+    git clone "$repo" "$dest"
+    cd "$dest"
+    git checkout $GIT_COMMIT
 elif [[ -n "$(git -C $repo status --porcelain)" ]]; then
     echo "Warning: GIT_COMMIT is not set and the current repo at $repo has uncommitted changes."
     echo "This may cause future jobs to fail or produce inconsistent results!"
@@ -34,4 +45,4 @@ mkdir -p "$WANDB_DIR"
 # Note: could potentially affect jax.distributed.initialize (according
 # to the warning that appears when it is used).
 # module load httpproxy/1.0
-srun --chdir="$dest" uv run --offline --frozen "$@"
+srun uv run --offline --frozen "$@"
