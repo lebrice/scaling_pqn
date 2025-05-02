@@ -492,6 +492,7 @@ def wandb_log(
 
     Doesn't work under jax.jit (intentionally so).
     """
+    # TODO: Do we have to at least unpack things the same way (run same jax ops) in all processes to avoid potential deadlocks?
     if jax.process_index() != 0:
         return
     if isinstance(step, jax.Array):
