@@ -24,15 +24,13 @@ import rich.syntax
 import tqdm
 import wandb
 import yaml
-from hydra.conf import HydraConf
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
-from jax.sharding import AbstractMesh, AxisType, Mesh, PartitionSpec
+from jax.sharding import AxisType, PartitionSpec
 from omegaconf import OmegaConf
 from wandb.sdk.wandb_run import Run
 
 from scaling_pqn.baseline import (
-    AlgoConfig,
     Baseline,
     CustomTrainState,
     Metrics,
@@ -41,7 +39,6 @@ from scaling_pqn.baseline import (
 )
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
-from scaling_pqn.utils import SCRATCH, get_mesh_axis_size
 
 logger = logging.getLogger(__name__)
 
@@ -226,20 +223,20 @@ def main_loop(
     rng: jax.Array,
     test_rng: jax.Array,
 ) -> Results:
-    runner_state = initial_state(rng)
+    runner_state = time_fn(initial_state)(rng)
     assert isinstance(runner_state, RunnerState)
-    assert isinstance(runner_state.train_state.timesteps, jax.Array)
-    current_timestep = runner_state.train_state.timesteps.flatten()[0].item()
+    current_timestep = int(_first_val(runner_state.train_state.timesteps))
 
     # Log at least every after each 5 % of the total number of updates
     # note, here `data_parallel_devices` is actually assumed to be 1.
     steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+    current_iteration = current_timestep // steps_per_iter  # todo: +1 when resuming?
+    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // steps_per_iter
+    remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
+    logger.info(f"Total number of iterations left to do: {remaining_iterations}")
 
-    num_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
-    logger.info(f"Total number of iterations left to do: {num_iterations}")
-
-    log_interval = min(math.ceil(0.01 * num_iterations), 100)
-    test_interval = min(math.ceil(0.05 * num_iterations), 1000)
+    log_interval = min(math.ceil(0.01 * remaining_iterations), 100)
+    test_interval = min(math.ceil(0.05 * remaining_iterations), 1000)
     logger.info(
         f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
     )
@@ -256,13 +253,24 @@ def main_loop(
     )
 
     train_metrics = None
-    for step in _get_pbar(
-        algo.config,
-        current_timestep=runner_state.train_state.timesteps,
-        num_seeds=config.NUM_SEEDS,
+
+    for step in tqdm.tqdm(
+        range(current_iteration, total_iterations),
+        initial=current_iteration,
+        total=total_iterations,
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=steps_per_iter,
+        unit="Environment steps",
+        desc=(
+            "Training..."
+            if config.NUM_SEEDS == 1
+            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
+        ),
     ):
         start = time.time()
-        runner_state, train_metrics = update_step(runner_state, jnp.asarray(step))
+        runner_state, train_metrics = time_fn(update_step, f"Step {step}")(
+            runner_state, jnp.asarray(step)
+        )
         runner_state = jax.block_until_ready(runner_state)
         assert isinstance(runner_state, RunnerState)
         dt = time.time() - start
@@ -317,6 +325,14 @@ def main_loop(
     return Results(
         runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
     )
+
+
+def _first_val(v: int | float | jax.Array):
+    if not isinstance(v, jax.Array):
+        return v
+    if v.ndim == 0:
+        return v.item()
+    return v.flatten()[0].item()
 
 
 def multiple_runs_vmap(
@@ -436,12 +452,9 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
 def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_dict: dict):
     mesh = jax.make_mesh((jax.device_count(),), ("batch",), axis_types=(AxisType.Explicit,))
     logger.info(f"Running a single seed across a mesh devices of size {mesh.shape}.")
-    # divide the number of environments per device and re-wrap the environments.
-    # TODO: Alternative would be to assume that the algo.config.NUM_ENVS is intended to be the number of
-    # environment on each device, and then we would need to multiply stuff when logging things to wandb.
-    # This also makes sense to do.
-    # original_algo_config = algo.config
-
+    # divide the number of environments per device and re-wrap the environments? OR,
+    # assume that the algo.config.NUM_ENVS is intended to be the number of environment
+    # on each device, and then we would need to multiply stuff when logging things to wandb.
     # algo = algo.adapt_for_data_parallelism(data_parallel_devices=mesh.size)
 
     def initial_state(rng: jax.Array) -> RunnerState:
@@ -570,11 +583,12 @@ def wandb_init[**P, OutT](
     extra_config: dict[str, Any] | None = None,
     *args: P.args,
     **kwargs: P.kwargs,
-):
-    kwargs = dict(copy.deepcopy(kwargs))
-    config: dict[str, Any] = kwargs.pop("config", {})
+) -> OutT:
+    kwargs = dict(copy.deepcopy(kwargs))  # type: ignore
+    config: dict[str, Any] = kwargs.pop("config", {})  # type: ignore
     if "SLURM_JOB_ID" in os.environ:
         name = kwargs.get("name", os.environ["SLURM_JOB_ID"])
+        assert isinstance(name, str)
         name_with_suffixes = (
             name + (f"_{i}" if i is not None else "") + (f"_{j}" if j is not None else "")
         )
@@ -585,7 +599,9 @@ def wandb_init[**P, OutT](
         kwargs["mode"] = "disabled"
     config.update(extra_config or {})
     kwargs["reinit"] = "create_new"
-    return _fn(*args, **kwargs, config=config | (extra_config or {}))
+    # entity=config.ENTITY if config.ENTITY else None,
+    # project=config.PROJECT if config.PROJECT else None,
+    return _fn(*args, **kwargs, config=config | (extra_config or {}))  # type: ignore
 
 
 def run_multiple_seeds_in_grid_shard_map(algo: Baseline, config: Config) -> list[Results]:
@@ -659,102 +675,6 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
-def _get_pbar(
-    algo_config: AlgoConfig,
-    *,
-    current_timestep: int | jax.Array,
-    data_parallel_devices: int = 1,
-    num_seeds: int = 1,
-):
-    """Common code for getting a progress bar.
-
-    Doesn't work under jit (intentionally so).
-    """
-    env_steps_per_update = algo_config.NUM_ENVS * algo_config.NUM_STEPS * data_parallel_devices
-    total_updates = int(algo_config.TOTAL_TIMESTEPS // env_steps_per_update)
-    # Assume that the timestep is the same in all runs.
-    if isinstance(current_timestep, jax.Array):
-        current_timestep = current_timestep.flatten()[0].item()
-        assert isinstance(current_timestep, int)
-    # todo: Is this right? Or should we add one if we're resuming?
-    current_update = current_timestep // env_steps_per_update
-
-    return tqdm.tqdm(
-        range(current_update, total_updates),
-        initial=current_update,
-        total=total_updates,
-        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-        unit_scale=env_steps_per_update,
-        unit="Environment steps",
-        desc="Training..." if num_seeds == 1 else f"Training ({num_seeds} seeds in parallel)",
-    )
-
-
-def _wandb_init(
-    dist_env: SlurmDistributedEnv | None,
-    config: Config,
-    algo_config: AlgoConfig,
-    hydra_config: HydraConf,
-    mesh: Mesh | AbstractMesh | None = None,
-    data_parallel_devices: int = 1,
-):
-    effective_num_envs = algo_config.NUM_ENVS
-    effective_num_envs *= data_parallel_devices
-
-    if jax.host_id() != 0:  # todo: only log on the first node?
-        return
-    # steps per environment in each update
-    effective_batch_size = effective_num_envs * algo_config.NUM_STEPS
-    num_seeds = get_mesh_axis_size("seed", mesh=mesh) or 1
-
-    print(f"Effective number of environments: {effective_num_envs}")
-    print(f"Environment steps per 'epoch': {effective_batch_size}")
-    print(f"Number of seeds being used in parallel: {num_seeds}")
-
-    save_dir = Path(config.SAVE_PATH or "logs/default")
-
-    if save_dir.exists():
-        # TODO: Properly resume the wandb run that was initiated in the existing save_dir.
-        name = save_dir.stem
-        id = save_dir.stem
-        group = save_dir.stem
-    elif dist_env:
-        name = f"{dist_env.job_id}_{dist_env.global_rank}"
-        if hydra_config.job.config_name:
-            name = f"{hydra_config.job.config_name}_{name}"
-        id = f"{dist_env.job_id}_{dist_env.global_rank}"
-        group = str(dist_env.job_id)
-    else:
-        name = hydra_config.job.override_dirname
-        id = None  # let wandb figure out the ID to use.
-        group = None
-
-    tags = [f"jax_{jax.__version__}"]
-    if hydra_config.job.config_name:
-        tags.append(hydra_config.job.config_name)
-
-    return wandb.init(
-        entity=config.ENTITY if config.ENTITY else None,
-        project=config.PROJECT if config.PROJECT else None,
-        # dir=save_dir,  # todo: not sure this is actually good to use.
-        mode=config.WANDB_MODE,  # if "http_proxy" not in os.environ else "offline"),
-        resume="allow",  # TODO: Try the new "create_new" option.
-        tags=tags,
-        name=name,
-        id=id,
-        group=group,
-        # mode=config["WANDB_MODE"],
-        # todo: use a flattened config with '.' as separator.
-        config=dict(
-            dist_env=dataclasses.asdict(dist_env) if dist_env else None,
-            effective_num_envs=effective_num_envs,
-            effective_batch_size=effective_batch_size,
-        ),
-        settings=wandb.Settings(code_dir="."),
-        save_code=True,
-    )
-
-
 def time_fn[**P, OutT](fn: Callable[P, OutT], desc: str = ""):
     desc = desc or fn.__name__
 
@@ -762,7 +682,6 @@ def time_fn[**P, OutT](fn: Callable[P, OutT], desc: str = ""):
     def _wrapped(*args: P.args, **kwargs: P.kwargs) -> OutT:
         t0 = time.time()
         out = fn(*args, **kwargs)
-        return out
         out = jax.block_until_ready(out)
         logger.debug(f"`{desc}` took {time.time() - t0} seconds to run.")
         return out
