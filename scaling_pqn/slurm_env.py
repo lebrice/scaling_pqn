@@ -54,11 +54,10 @@ class SlurmDistributedEnv:
     )
     gpus_per_task: int = dataclasses.field(
         default_factory=lambda: (
-            get_gpus_per_task(os.environ["SLURM_TRES_PER_TASK"])
-            if "SLURM_TRES_PER_TASK" in os.environ
-            # TODO: Actually divide the gpus from the --gres=gpu:h100:4 flag by the number of tasks per node instead
-            # reverting to just SLURM_GPUS_ON_NODE (which would be wrong! in that case!)
-            else int(os.environ["SLURM_GPUS_ON_NODE"])
+            get_gpus_per_task(slurm_tres_per_task)
+            if (slurm_tres_per_task := os.environ.get("SLURM_TRES_PER_TASK"))
+            and "gpu" in slurm_tres_per_task
+            else int(os.environ["SLURM_GPUS_ON_NODE"]) // int(os.environ["SLURM_NTASKS_PER_NODE"])
         )
     )
     node_index: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NODEID"]))

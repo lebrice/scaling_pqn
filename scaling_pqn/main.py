@@ -160,18 +160,7 @@ def run(config_dict: dict) -> list[Results]:
         return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
 
     # Each run needs multiple devices.
-    assert jax.device_count() % config.data_parallel_devices == 0, (
-        f"Can't distribute {config.NUM_SEEDS=} runs with {config.data_parallel_devices=} devices each: "
-        f"{jax.device_count()=} is not divisible by {config.data_parallel_devices}!"
-    )
-    # Need to run some kind of N x M grid of runs. Probably doable with shard_map.
-    mesh = jax.make_mesh(
-        (jax.device_count() // config.data_parallel_devices, config.data_parallel_devices),
-        ("seed", "batch"),
-        axis_types=(AxisType.Explicit, AxisType.Explicit),  # todo: not sure what impact this has.
-    )
-    with jax.sharding.use_mesh(mesh):
-        return run_multiple_seeds_in_grid_shard_map(algo, config)
+    return run_multiple_seeds_in_grid_shard_map(algo, config)
 
 
 def single_run(
@@ -305,7 +294,9 @@ def main_loop(
                 step=runner_state.train_state.timesteps,
                 unstack=False,
             )
-            logger.info("Test metrics at step %s: %s", test_metrics["returned_episode_returns"])
+            logger.info(
+                "Test metrics at step %s: %s", step, test_metrics["returned_episode_returns"]
+            )
             wandb_log(
                 wandb_run,
                 jax.device_get(add_prefix("test/", test_metrics)),
@@ -606,6 +597,16 @@ def run_multiple_seeds_in_grid_shard_map(algo: Baseline, config: Config) -> list
 
     This uses all GPUs, where each GPU runs multiple training runs in parallel.
     """
+    assert jax.device_count() % config.data_parallel_devices == 0, (
+        f"Can't distribute {config.NUM_SEEDS=} runs with {config.data_parallel_devices=} devices each: "
+        f"{jax.device_count()=} is not divisible by {config.data_parallel_devices}!"
+    )
+    # Need to run some kind of N x M grid of runs. Probably doable with shard_map.
+    mesh = jax.make_mesh(
+        (jax.device_count() // config.data_parallel_devices, config.data_parallel_devices),
+        ("seed", "batch"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),  # todo: not sure what impact this has.
+    )
     raise NotImplementedError("TODO")
 
 
@@ -629,7 +630,7 @@ def wandb_log(
     if not isinstance(wandb_run, Sequence):
         # Base case: single run, single metric.
         logger.debug("Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step)
-        wandb_run.log(metrics, step=step)
+        wandb_run.log(jax.block_until_ready(metrics), step=step)
     else:
         for i, wandb_run in enumerate(wandb_run):
             if unstack:
