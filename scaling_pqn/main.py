@@ -581,6 +581,8 @@ def wandb_init[**P, OutT](
         kwargs["name"] = name_with_suffixes
         kwargs["group"] = os.environ["SLURM_JOB_ID"]
         config.update({k: v for k, v in os.environ.items() if k.startswith("SLURM")})
+    if jax.process_index() != 0:
+        kwargs["mode"] = "disabled"
     config.update(extra_config or {})
     kwargs["reinit"] = "create_new"
     return _fn(*args, **kwargs, config=config | (extra_config or {}))
