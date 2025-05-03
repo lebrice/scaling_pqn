@@ -1,10 +1,12 @@
 import dataclasses
 import time
+from typing import Any
 
 import chex
 import hydra
 import jax
 import jax.numpy as jnp
+import omegaconf
 import pytest
 from hydra import compose, initialize
 from jax import Array
@@ -13,7 +15,7 @@ from tensor_regression import TensorRegressionFixture
 from scaling_pqn.baseline import AlgoConfig, Baseline, CustomTrainState, Metrics, RunnerState
 from scaling_pqn.config import Config
 from scaling_pqn.conftest import algo_config, config_name, flatten_dict, overrides
-from scaling_pqn.main import main_loop
+from scaling_pqn.main import run
 from scaling_pqn.utils import get_mesh_axis_size, register_dataclass
 
 
@@ -95,16 +97,13 @@ class TestBaseline:
     @pytest.mark.parametrize("jit", [True, False], ids=["jit", "no_jit"])
     def test_result_is_reproducible(
         self,
-        algo: Baseline,
-        config: Config[Baseline],
-        algo_config: str,
+        config_dict: dict[str, Any],
         seed: int,
         tensor_regression: TensorRegressionFixture,
         jit: bool,
     ):
-        # todo: Ideally we wouldn't use `algo.train`, but rather `main.main_loop` that does the shard-map and all.
         t0 = time.time()
-        results = main_loop(algo, config)
+        results = run(config_dict | {"SEED": seed, "jit": jit})
         results = jax.block_until_ready(results)
         print(f"Took {time.time() - t0} seconds to run.")
 

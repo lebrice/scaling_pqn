@@ -1,4 +1,5 @@
 import time
+from typing import Any
 from unittest.mock import Mock
 
 import jax.numpy as jnp
@@ -6,7 +7,7 @@ import pytest
 
 from scaling_pqn.baseline_test import FakeBaseline
 from scaling_pqn.conftest import algo_config, config_name, overrides
-from scaling_pqn.main import main_loop, wandb_log
+from scaling_pqn.main import run, wandb_log
 
 # todo: Could perhaps get the overrides to test with from a new pytest command-line option?
 # For example pytest -x -v scaling_pqn/main_test.py --config_name config --overrides "algo=baseline NUM_ENVS=10"
@@ -19,9 +20,9 @@ from scaling_pqn.main import main_loop, wandb_log
 @pytest.mark.parametrize(config_name.__name__, ["config"], indirect=True)
 @pytest.mark.parametrize(algo_config.__name__, ["fake_baseline"], indirect=True)
 @pytest.mark.parametrize(overrides.__name__, ["algo.TOTAL_TIMESTEPS=1_000_000"], indirect=True)
-def test_main_loop(algo: FakeBaseline):
+def test_main_loop(config_dict: dict[str, Any]):
     t0 = time.time()
-    results = main_loop(algo, config=algo.config)
+    results = run(config_dict)
     print(results)
     t1 = time.time()
     print(f"Time taken: {t1 - t0:.2f} seconds")

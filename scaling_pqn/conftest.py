@@ -6,6 +6,7 @@ from typing import Any
 import hydra
 import jax
 import numpy as np
+import omegaconf
 import pytest
 from hydra import compose, initialize
 from tensor_regression.stats import get_simple_attributes
@@ -75,19 +76,32 @@ def config_name(request: pytest.FixtureRequest):
 
 
 @pytest.fixture
-def algo(config_name: str, overrides: list[str]):
+def config_dict(config_name: str, overrides: list[str]):
     # We want > 1 update for testing.
     with initialize(version_base=None, config_path="./configs"):
         # config is relative to a module
         logger.info(f"Creating config with overrides: {overrides}")
-        cfg = compose(config_name=config_name, overrides=overrides)
-        config = hydra.utils.instantiate(cfg)
-        assert isinstance(config, Config)
-        algo = config.instantiate_algo()
-        assert isinstance(algo, Baseline)
-        yield algo
+        config_dict = compose(config_name=config_name, overrides=overrides)
+
+        config_dict = omegaconf.OmegaConf.to_container(config_dict, resolve=True)
+        assert isinstance(config_dict, dict)
+        yield config_dict
 
 
 @pytest.fixture
-def config(algo: Baseline):
-    yield algo.config
+def config(config_dict: dict[str, Any]):
+    config = hydra.utils.instantiate(config_dict)
+    assert isinstance(config, Config)
+    return config
+
+
+@pytest.fixture
+def algo(config: Config):
+    algo = config.instantiate_algo()
+    assert isinstance(algo, Baseline)
+    return algo
+
+
+@pytest.fixture
+def algo_config(algo: Baseline):
+    return algo.config
