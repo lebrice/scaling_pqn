@@ -327,7 +327,7 @@ def main_loop(
     )
 
 
-def _first_val(v: int | float | jax.Array):
+def _first_val(v: int | jax.Array):
     if not isinstance(v, jax.Array):
         return v
     if v.ndim == 0:
@@ -360,8 +360,6 @@ def multiple_runs_vmap(
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
 
-    assert jax.process_index() == 0
-
     wandb_runs = [
         wandb_init(i=i, config=config_dict | {"seed": seed_i, "test_seed": test_seed})
         for i, seed_i in enumerate(seeds)
@@ -388,6 +386,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     This uses all (local?) GPUs, where each GPU runs multiple training runs in parallel.
     """
     # For simplicity, assuming for now that this is being run as the only task that controls all gpus of a node.
+    # TODO: Not sure if pmap would work in a multi-node setup.
     assert jax.process_index() == 0 and jax.process_count() == 1
 
     num_devices = jax.device_count()
@@ -395,8 +394,6 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     assert seeds_per_device >= 1
     logger.info(f"Running multiple seeds in a {num_devices} x {seeds_per_device} grid.")
     assert config.data_parallel_devices == 1
-    # TODO: Not sure if pmap would work in a multi-node setup.
-    # assert jax.local_device_count() == num_devices
     assert config.NUM_SEEDS % num_devices == 0, (
         f"Can't distribute seeds between gpus: {config.NUM_SEEDS=} is not divisible by {jax.device_count()=}"
     )
@@ -622,12 +619,11 @@ def wandb_log(
 
     Doesn't work under jax.jit (intentionally so).
     """
-    # TODO: Do we have to at least unpack things the same way (run same jax ops) in all processes to avoid potential deadlocks?
-    if jax.process_index() != 0:
-        return
-    if isinstance(step, jax.Array):
-        # Assume it's the same timestep for all runs, otherwise things might be tricky.
-        step = step.item() if step.ndim == 0 else step.flatten()[0].item()
+    # TODO: Do we have to at least unpack things the same way (run same jax ops)
+    # in all processes to avoid potential deadlocks?
+
+    # Assume it's the same timestep for all runs, otherwise things might be tricky.
+    step = _first_val(step)
     assert isinstance(step, int)
 
     if not isinstance(wandb_run, Sequence):
