@@ -242,8 +242,9 @@ def main_loop(
     wandb_log(
         wandb_run,
         jax.device_get(add_prefix("test/", test_metrics)),
-        step=runner_state.train_state.timesteps,
+        step=current_timestep,
     )
+    log_gif(algo, wandb_run, runner_state, current_timestep)
 
     train_metrics = None
 
@@ -282,7 +283,6 @@ def main_loop(
                 jax.device_get(add_prefix("train/", train_metrics)),
                 step=runner_state.train_state.timesteps,
             )
-            log_gif(algo, wandb_run, runner_state, current_timestep)
 
         if step % test_interval == 0:
             start = time.time()
@@ -308,6 +308,7 @@ def main_loop(
                 jax.device_get(add_prefix("test/", test_metrics)),
                 step=current_timestep,
             )
+            log_gif(algo, wandb_run, runner_state, current_timestep)
 
     assert train_metrics is not None
 
