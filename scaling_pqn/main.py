@@ -267,10 +267,11 @@ def main_loop(
         runner_state = jax.block_until_ready(runner_state)
         assert isinstance(runner_state, RunnerState)
         dt = time.time() - start
+        current_timestep = _first_val(runner_state.train_state.timesteps)
         wandb_log(
             wandb_run,
             {"train/steps_per_second": steps_per_iter / dt},
-            step=runner_state.train_state.timesteps,
+            step=current_timestep,
             unstack=False,
         )
         assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
@@ -296,7 +297,7 @@ def main_loop(
             wandb_log(
                 wandb_run,
                 {"test/steps_per_second": test_steps / dt},
-                step=runner_state.train_state.timesteps,
+                step=current_timestep,
                 unstack=False,
             )
             logger.info(
@@ -305,7 +306,7 @@ def main_loop(
             wandb_log(
                 wandb_run,
                 jax.device_get(add_prefix("test/", test_metrics)),
-                step=runner_state.train_state.timesteps,
+                step=current_timestep,
             )
 
     assert train_metrics is not None
