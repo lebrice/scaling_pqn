@@ -1,18 +1,35 @@
 """Seems to be taken from https://github.com/MichaelTMatthews/Craftax_Baselines/blob/main/ppo_rnn.py#L40"""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import partial
-from typing import Literal
+from typing import Any, Literal
 
+import chex
 import flax.linen as nn
+import gymnax
+import gymnax.environments.spaces
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.training.train_state import TrainState
 from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment
 
 from scaling_pqn.networks.layers import BatchRenorm
 from scaling_pqn.utils import register_dataclass
+
+
+class TrainStateWithBatchStats(TrainState):
+    batch_stats: Any
+
+
+@register_dataclass
+@dataclass(frozen=True, kw_only=True)
+class RnnNetworkOutput:
+    action: jax.Array
+    hidden: list[tuple[jax.Array, jax.Array]]
+    q_values: jax.Array
 
 
 class ScannedRNN(nn.Module):
@@ -46,6 +63,7 @@ class ScannedRNN(nn.Module):
     @staticmethod
     def initialize_carry(hidden_size, *batch_size, dtype: jnp.dtype | None = None):
         # Use a dummy key since the default state init fn is just zeros.
+        # TODO: Don't use a dummy key, and instead vmap on this function to initialize the carry for multiple envs.
         return nn.OptimizedLSTMCell(hidden_size, parent=None, dtype=dtype).initialize_carry(
             jax.random.PRNGKey(0), (*batch_size, hidden_size)
         )
@@ -116,8 +134,66 @@ class RNNQNetwork(nn.Module):
 
         return new_hidden, q_vals
 
+    def get_action(
+        self,
+        obs: jax.Array,
+        done: jax.Array,
+        last_action: jax.Array,
+        last_network_output: RnnNetworkOutput,
+        train_state: TrainStateWithBatchStats,
+        train: bool = False,
+    ):
+        _obs = obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
+        _done = done[np.newaxis]  # (1 (dummy time), num_envs)
+        _last_action = last_action[np.newaxis]  # (1 (dummy time), num_envs)
+        hs = last_network_output.hidden
+        # (num_envs, hidden_size), (1, num_envs, num_actions)
+        new_hs, q_vals = self.apply(
+            {
+                "params": train_state.params,
+                "batch_stats": train_state.batch_stats,
+            },
+            hs,
+            _obs,
+            _done,
+            _last_action,
+            train=train,
+        )
+        assert isinstance(q_vals, jax.Array)
+        q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
+        action = q_vals.argmax(axis=-1)
+
+        network_output = RnnNetworkOutput(
+            action=action,
+            hidden=new_hs,
+            q_values=q_vals,
+        )
+        return action, network_output
+
     def initialize_carry(self, *batch_size: int):
         return [
             ScannedRNN.initialize_carry(self.hidden_size, *batch_size, dtype=self.dtype)
             for _ in range(self.num_rnn_layers)
         ]
+
+    def initialize_carry_2(self, rng: chex.PRNGKey, env: Environment, env_params: EnvParams):
+        """Initialize the "carry" (dataclass) used when stepping through the env with scan."""
+        # could eventually need a network seed for this init.
+        observation_space = env.observation_space(env_params)
+        assert isinstance(observation_space, gymnax.environments.spaces.Box)
+        observation = observation_space.sample(rng)
+        action_space = env.action_space(env_params)
+        assert isinstance(action_space, gymnax.environments.spaces.Discrete)
+        action = action_space.sample(rng)
+        return RnnNetworkOutput(
+            hidden=[
+                nn.OptimizedLSTMCell(
+                    self.hidden_size, parent=None, dtype=self.dtype
+                ).initialize_carry(rng, input_shape=(self.hidden_size,))
+                for _layer_index in range(self.num_rnn_layers)
+            ],
+            action=jnp.zeros_like(action),
+            q_values=jnp.zeros_like(
+                action, shape=(*action.shape, action_space.n), dtype=self.dtype
+            ),
+        )

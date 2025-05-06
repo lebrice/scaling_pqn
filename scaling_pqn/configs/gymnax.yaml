@@ -1,8 +1,0 @@
-defaults:
-  - config
-  - env: cartpole
-  - algo: baseline
-algo:
-  USE_OPTIMISTIC_RESETS: False
-  TOTAL_TIMESTEPS: 1e6
-  TOTAL_TIMESTEPS_DECAY: 1e6

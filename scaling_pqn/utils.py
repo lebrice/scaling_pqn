@@ -206,7 +206,7 @@ def get_mesh_axis_size(axis_name: str, mesh: Mesh | AbstractMesh | None = None) 
     mesh = mesh if mesh is not None else get_abstract_mesh()
     if axis_name not in mesh.axis_names:
         return None
-    return mesh.axis_sizes[mesh.axis_names.index(axis_name)]
+    return mesh.shape[axis_name]
 
 
 class MappingMixin:

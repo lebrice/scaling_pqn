@@ -12,6 +12,25 @@ from jax.sharding import AxisType, PartitionSpec
 
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 
+# def update_step(
+#     network_weights: dict[str, jax.Array], input: jax.Array
+# ) -> tuple[dict[str, jax.Array], dict[str, jax.Array]]:
+#     # This is a dummy function to simulate a network update.
+#     # In a real scenario, this would involve more complex operations.
+#     # return network_weights, step_index + 1
+#     step_metrics = {"accuracy": input + 1}
+#     return network_weights, step_metrics
+
+
+# def main():
+#     initial_weights = {"W": jnp.ones((2, 3)), "b": jnp.zeros((2, 3))}
+#     dataset = jnp.ones((2, 3))
+#     final_weights, all_step_metrics = jax.lax.scan(
+#         update_step,
+#         init=initial_weights,
+#         xs=dataset,
+#     )
+
 
 def initial_state(
     actor_rng: jax.Array,

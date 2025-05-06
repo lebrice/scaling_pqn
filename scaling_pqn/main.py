@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -12,10 +13,12 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from gymnax import EnvState
 import hydra
 import hydra_zen
 import jax
 import jax.numpy as jnp
+from matplotlib import pyplot as plt
 import omegaconf
 import rich
 import rich.logging
@@ -36,6 +39,7 @@ from scaling_pqn.baseline import (
     Metrics,
     Results,
     RunnerState,
+    render_episode,
 )
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
@@ -277,6 +281,7 @@ def main_loop(
                 jax.device_get(add_prefix("train/", train_metrics)),
                 step=runner_state.train_state.timesteps,
             )
+            log_gif(algo, wandb_run, runner_state, current_timestep)
 
         if step % test_interval == 0:
             start = time.time()
@@ -315,6 +320,67 @@ def main_loop(
     )
     return Results(
         runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
+    )
+
+
+def log_gif(
+    algo: Baseline, wandb_run: WandbRuns, runner_state: RunnerState, current_timestep: int
+):
+    num_steps = algo.config.NUM_STEPS  # note: Could actually be different here if we wanted to.
+    transitions, env_states, infos = algo.collect_full_transitions(
+        train_state=runner_state.train_state,
+        env=algo.train_env,
+        env_params=algo.train_env_params,
+        epsilon=0.0,
+        rng=runner_state.rng,
+        num_steps=num_steps,
+        train=False,
+    )
+    from gymnax.visualize import Visualizer
+    # transitions = runner_state.memory_transitions
+
+    # env_states: [num_steps, num_envs, ...]
+    env_index = 0
+    env_states_sequence: list[EnvState] = [
+        # (log_env_state)[step_index, env_index].env_state
+        jax.tree.map(operator.itemgetter((step_index, env_index)), env_states).env_state
+        for step_index in range(num_steps)
+    ]
+    rewards_sequence = transitions.reward[:, env_index]
+
+    # Other possibility: Get the list of images instead of trying to do things in-place with the Visualizer.
+    # from gymnax.visualize.vis_gym import render_env
+    # images = [
+    #     # Need to pass the base env (no vectorization)
+    #     render_env(
+    #         env=algo.env,
+    #         state=env_states.env_state[step_index, env_index],
+    #         params=algo.env_params,
+    #     )
+    #     for step_index in range(num_steps)
+    # ]
+    # video = wandb.Video(images, )
+    vis = Visualizer(
+        algo.env,
+        algo.env_params,
+        state_seq_arg=env_states_sequence,
+        reward_seq_arg=rewards_sequence,
+    )
+    assert not isinstance(wandb_run, Sequence)
+    log_dir = wandb_run.dir  # could also be a good thing to use so they show up in wandb.
+    gif_path = Path(f"logs/{os.environ['SLURM_JOB_ID']}") / f"episode_{current_timestep}.gif"
+    logger.info(f"Saving gif to {gif_path}")
+    # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
+    # there.
+    gif_path.parent.mkdir(exist_ok=True, parents=True)
+    with contextlib.redirect_stderr(None):
+        vis.animate(str(gif_path))
+    plt.close(vis.fig)
+    wandb_log(
+        wandb_run,
+        {"train/gif": wandb.Image(str(gif_path))},
+        step=current_timestep,
+        unstack=False,
     )
 
 
@@ -630,7 +696,7 @@ def wandb_log(
     if not isinstance(wandb_run, Sequence):
         # Base case: single run, single metric.
         logger.debug("Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step)
-        wandb_run.log(jax.block_until_ready(metrics), step=step)
+        wandb_run.log(metrics, step=step)
     else:
         for i, wandb_run in enumerate(wandb_run):
             if unstack:
