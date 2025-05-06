@@ -1,11 +1,13 @@
+import contextlib
 import dataclasses
 import functools
 import inspect
 import logging
+from pathlib import Path
 import sys
 import typing
 from functools import partial
-from typing import Any, Self, TypedDict
+from typing import Any, Callable, Self, TypedDict
 
 import chex
 import flax
@@ -14,6 +16,7 @@ import hydra
 import jax
 import jax.experimental
 import jax.numpy as jnp
+from matplotlib import pyplot as plt
 import numpy as np
 import optax
 import wandb
@@ -27,6 +30,7 @@ from gymnax.environments.environment import (  # noqa
 )
 from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
+from gymnax.visualize.visualizer import Visualizer
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper, LogWrapper, OptimisticResetVecEnvWrapper
 from scaling_pqn.networks.rnn import RNNQNetwork
@@ -1074,21 +1078,41 @@ class Baseline:
         return train_state
 
 
-def log_wandb(thing: Any, *, step: int | jax.Array):
-    jax.experimental.io_callback(wandb.log, (), thing, step=step)
+def render_episode(
+    actor: Callable[[jax.Array, chex.PRNGKey], jax.Array],
+    env: Environment[Any, TEnvParams],
+    env_params: TEnvParams,
+    gif_path: Path,
+    rng: chex.PRNGKey,
+    num_steps: int = 200,
+):
+    state_seq, reward_seq = [], []
+    rng, rng_reset = jax.random.split(rng)
+    obs, env_state = env.reset(rng_reset, env_params)
+    for step in range(num_steps):
+        state_seq.append(env_state)
+        rng, rng_act, rng_step = jax.random.split(rng, 3)
+        action = actor(obs, rng_act)
+        next_obs, next_env_state, reward, done, info = env.step(
+            key=rng_step, state=env_state, action=action, params=env_params
+        )
+        reward_seq.append(reward)
+        # if done or step >= 500:
+        #     break
+        obs = next_obs
+        env_state = next_env_state
 
-
-# @hydra.main(version_base=None, config_path="./configs", config_name="baseline")
-# def main(config):
-#     config = hydra.utils.instantiate(config)
-#     assert isinstance(config, Config)
-#     # config = OmegaConf.to_container(config)
-#     print("Config:")
-#     rich.pretty.pprint(config)
-#     if config["HYP_TUNE"]:
-#         tune(config)
-#     else:
-#         single_run(config)
+    cum_rewards = jnp.cumsum(jnp.array(reward_seq))
+    vis = Visualizer(env, env_params, state_seq, cum_rewards)
+    # gif_path = Path(log_dir) / f"epoch_{current_epoch}.gif"
+    logger.info(f"Saving gif to {gif_path}")
+    # print(f"Saving gif to {gif_path}")
+    # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
+    # there.
+    gif_path.parent.mkdir(exist_ok=True, parents=True)
+    with contextlib.redirect_stderr(None):
+        vis.animate(str(gif_path))
+    plt.close(vis.fig)
 
 
 if __name__ == "__main__":
