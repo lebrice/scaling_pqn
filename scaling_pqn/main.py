@@ -639,7 +639,9 @@ def log_gif(
     if isinstance(wandb_run, Sequence):
         ...
 
-    transitions, env_states, _infos = jax.jit(algo.collect_full_transitions)(
+    transitions, env_states, _infos = jax.jit(
+        algo.collect_full_transitions, static_argnames=["env", "num_steps"]
+    )(
         train_state=runner_state.train_state,
         env=env,
         env_params=env_params,
