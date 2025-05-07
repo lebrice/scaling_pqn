@@ -2,7 +2,7 @@
 defaults:
   - algo: baseline
   - env: craftax_symbolic_v1
-
+  - _self_
 _target_: scaling_pqn.config.Config
 
 # Same as `env` by default. Could also be overridden by the command line.

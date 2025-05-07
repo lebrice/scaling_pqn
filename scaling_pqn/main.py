@@ -13,12 +13,10 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from gymnax import EnvState
 import hydra
 import hydra_zen
 import jax
 import jax.numpy as jnp
-from matplotlib import pyplot as plt
 import omegaconf
 import rich
 import rich.logging
@@ -27,9 +25,11 @@ import rich.syntax
 import tqdm
 import wandb
 import yaml
+from gymnax import EnvState
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
 from jax.sharding import AxisType, PartitionSpec
+from matplotlib import pyplot as plt
 from omegaconf import OmegaConf
 from wandb.sdk.wandb_run import Run
 
@@ -39,10 +39,10 @@ from scaling_pqn.baseline import (
     Metrics,
     Results,
     RunnerState,
-    render_episode,
 )
 from scaling_pqn.config import Config
 from scaling_pqn.slurm_env import SlurmDistributedEnv
+from scaling_pqn.visualizer import Visualizer
 
 logger = logging.getLogger(__name__)
 
@@ -204,196 +204,6 @@ def single_run(
     return results
 
 
-def main_loop(
-    algo: Baseline,
-    config: Config,
-    initial_state: Callable[[jax.Array], RunnerState],
-    get_test_metrics: Callable[[CustomTrainState, jax.Array], dict[str, jax.Array]],
-    update_step: Callable[
-        [RunnerState, jax.Array], tuple[RunnerState, dict[str, jax.Array] | Metrics]
-    ],
-    wandb_run: Run | WandbRuns,
-    rng: jax.Array,
-    test_rng: jax.Array,
-) -> Results:
-    runner_state = time_fn(initial_state)(rng)
-    assert isinstance(runner_state, RunnerState)
-    current_timestep = int(_first_val(runner_state.train_state.timesteps))
-
-    # Log at least every after each 5 % of the total number of updates
-    # note, here `data_parallel_devices` is actually assumed to be 1.
-    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
-    current_iteration = current_timestep // steps_per_iter  # todo: +1 when resuming?
-    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // steps_per_iter
-    remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
-    logger.info(f"Total number of iterations left to do: {remaining_iterations}")
-
-    log_interval = min(math.ceil(0.01 * remaining_iterations), 100)
-    test_interval = min(math.ceil(0.05 * remaining_iterations), 1000)
-    logger.info(
-        f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
-    )
-    logger.info(
-        f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
-    )
-
-    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
-    wandb_log(
-        wandb_run,
-        jax.device_get(add_prefix("test/", test_metrics)),
-        step=current_timestep,
-    )
-    log_gif(algo, wandb_run, runner_state, current_timestep)
-
-    train_metrics = None
-
-    for step in tqdm.tqdm(
-        range(current_iteration, total_iterations),
-        initial=current_iteration,
-        total=total_iterations,
-        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-        unit_scale=steps_per_iter,
-        unit="Environment steps",
-        desc=(
-            "Training..."
-            if config.NUM_SEEDS == 1
-            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
-        ),
-    ):
-        start = time.time()
-        runner_state, train_metrics = time_fn(update_step, f"Step {step}")(
-            runner_state, jnp.asarray(step)
-        )
-        runner_state = jax.block_until_ready(runner_state)
-        assert isinstance(runner_state, RunnerState)
-        dt = time.time() - start
-        current_timestep = _first_val(runner_state.train_state.timesteps)
-        wandb_log(
-            wandb_run,
-            {"train/steps_per_second": steps_per_iter / dt},
-            step=current_timestep,
-            unstack=False,
-        )
-        assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
-
-        if step % log_interval == 0:
-            wandb_log(
-                wandb_run,
-                jax.device_get(add_prefix("train/", train_metrics)),
-                step=runner_state.train_state.timesteps,
-            )
-
-        if step % test_interval == 0:
-            start = time.time()
-            test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-            test_metrics = jax.block_until_ready(test_metrics)
-            dt = time.time() - start
-            test_steps = (
-                algo.config.TEST_NUM_ENVS
-                * algo.config.TEST_NUM_STEPS
-                * config.data_parallel_devices
-            )
-            wandb_log(
-                wandb_run,
-                {"test/steps_per_second": test_steps / dt},
-                step=current_timestep,
-                unstack=False,
-            )
-            logger.info(
-                "Test metrics at step %s: %s", step, test_metrics["returned_episode_returns"]
-            )
-            wandb_log(
-                wandb_run,
-                jax.device_get(add_prefix("test/", test_metrics)),
-                step=current_timestep,
-            )
-            log_gif(algo, wandb_run, runner_state, current_timestep)
-
-    assert train_metrics is not None
-
-    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-    logger.info("Final test metrics: %s", test_metrics["returned_episode_returns"])
-
-    wandb_log(
-        wandb_run,
-        jax.device_get(add_prefix("test/", test_metrics)),
-        step=runner_state.train_state.timesteps,
-    )
-    return Results(
-        runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
-    )
-
-
-def log_gif(
-    algo: Baseline, wandb_run: WandbRuns, runner_state: RunnerState, current_timestep: int
-):
-    num_steps = algo.config.NUM_STEPS  # note: Could actually be different here if we wanted to.
-    transitions, env_states, infos = algo.collect_full_transitions(
-        train_state=runner_state.train_state,
-        env=algo.train_env,
-        env_params=algo.train_env_params,
-        epsilon=0.0,
-        rng=runner_state.rng,
-        num_steps=num_steps,
-        train=False,
-    )
-    from gymnax.visualize import Visualizer
-    # transitions = runner_state.memory_transitions
-
-    # env_states: [num_steps, num_envs, ...]
-    env_index = 0
-    env_states_sequence: list[EnvState] = [
-        # (log_env_state)[step_index, env_index].env_state
-        jax.tree.map(operator.itemgetter((step_index, env_index)), env_states).env_state
-        for step_index in range(num_steps)
-    ]
-    rewards_sequence = transitions.reward[:, env_index]
-
-    # Other possibility: Get the list of images instead of trying to do things in-place with the Visualizer.
-    # from gymnax.visualize.vis_gym import render_env
-    # images = [
-    #     # Need to pass the base env (no vectorization)
-    #     render_env(
-    #         env=algo.env,
-    #         state=env_states.env_state[step_index, env_index],
-    #         params=algo.env_params,
-    #     )
-    #     for step_index in range(num_steps)
-    # ]
-    # video = wandb.Video(images, )
-    vis = Visualizer(
-        algo.env,
-        algo.env_params,
-        state_seq_arg=env_states_sequence,
-        reward_seq_arg=rewards_sequence,
-    )
-    assert not isinstance(wandb_run, Sequence)
-    log_dir = wandb_run.dir  # could also be a good thing to use so they show up in wandb.
-    gif_path = Path(f"logs/{os.environ['SLURM_JOB_ID']}") / f"episode_{current_timestep}.gif"
-    logger.info(f"Saving gif to {gif_path}")
-    # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
-    # there.
-    gif_path.parent.mkdir(exist_ok=True, parents=True)
-    with contextlib.redirect_stderr(None):
-        vis.animate(str(gif_path))
-    plt.close(vis.fig)
-    wandb_log(
-        wandb_run,
-        {"train/gif": wandb.Image(str(gif_path))},
-        step=current_timestep,
-        unstack=False,
-    )
-
-
-def _first_val(v: int | jax.Array):
-    if not isinstance(v, jax.Array):
-        return v
-    if v.ndim == 0:
-        return v.item()
-    return v.flatten()[0].item()
-
-
 def multiple_runs_vmap(
     algo: Baseline, config: Config, config_dict: dict[str, Any]
 ) -> list[Results]:
@@ -402,19 +212,19 @@ def multiple_runs_vmap(
     This uses one GPU.
     """
     # Base case: Simple, single-seed, single-device run:
+    update_step = algo.update_step
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
-    update_step = algo.update_step
 
     # Vmap to run multiple seeds in parallel.
+    update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    update_step = jax.vmap(update_step, in_axes=(0, None))
 
     if config.jit:
+        update_step = jax.jit(update_step)
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
-        update_step = jax.jit(update_step)
 
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
@@ -457,19 +267,19 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
         f"Can't distribute seeds between gpus: {config.NUM_SEEDS=} is not divisible by {jax.device_count()=}"
     )
     # Base case: Simple, single-seed, single-device run:
+    update_step = algo.update_step
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
-    update_step = algo.update_step
 
     # Vmap to run multiple seeds in parallel on each device
+    update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    update_step = jax.vmap(update_step, in_axes=(0, None))
 
     # Pmap to run on multiple devices
+    update_step = jax.pmap(update_step, in_axes=(0, None))
     initial_state = jax.pmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.pmap(get_test_metrics, in_axes=(0, None))
-    update_step = jax.pmap(update_step, in_axes=(0, None))
 
     if not config.jit:
         logger.warning(f"Ignoring {config.jit=} because jax.pmap already jits the functions.")
@@ -676,6 +486,202 @@ def run_multiple_seeds_in_grid_shard_map(algo: Baseline, config: Config) -> list
         axis_types=(AxisType.Explicit, AxisType.Explicit),  # todo: not sure what impact this has.
     )
     raise NotImplementedError("TODO")
+
+
+def main_loop(
+    algo: Baseline,
+    config: Config,
+    initial_state: Callable[[jax.Array], RunnerState],
+    get_test_metrics: Callable[[CustomTrainState, jax.Array], dict[str, jax.Array]],
+    update_step: Callable[
+        [RunnerState, jax.Array], tuple[RunnerState, dict[str, jax.Array] | Metrics]
+    ],
+    wandb_run: Run | WandbRuns,
+    rng: jax.Array,
+    test_rng: jax.Array,
+) -> Results:
+    runner_state = time_fn(initial_state)(rng)
+    assert isinstance(runner_state, RunnerState)
+    current_timestep = int(_first_val(runner_state.train_state.timesteps))
+
+    # Log at least every after each 5 % of the total number of updates
+    # note, here `data_parallel_devices` is actually assumed to be 1.
+    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+    current_iteration = current_timestep // steps_per_iter  # todo: +1 when resuming?
+    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // steps_per_iter
+    remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
+    logger.info(f"Total number of iterations left to do: {remaining_iterations}")
+
+    log_interval = min(math.ceil(0.01 * remaining_iterations), 100)
+    test_interval = min(math.ceil(0.05 * remaining_iterations), 1000)
+    logger.info(
+        f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
+    )
+    logger.info(
+        f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
+    )
+
+    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+    logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
+    wandb_log(
+        wandb_run,
+        jax.device_get(add_prefix("test/", test_metrics)),
+        step=current_timestep,
+    )
+    if config.NUM_SEEDS == 1:
+        log_gif(algo, wandb_run, runner_state, current_timestep)
+
+    train_metrics = None
+
+    for step in tqdm.tqdm(
+        range(current_iteration, total_iterations),
+        initial=current_iteration,
+        total=total_iterations,
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=steps_per_iter,
+        unit="Environment steps",
+        desc=(
+            "Training..."
+            if config.NUM_SEEDS == 1
+            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
+        ),
+    ):
+        start = time.time()
+        runner_state, train_metrics = time_fn(update_step, f"Step {step}")(
+            runner_state, jnp.asarray(step)
+        )
+        runner_state = jax.block_until_ready(runner_state)
+        assert isinstance(runner_state, RunnerState)
+        dt = time.time() - start
+        current_timestep = _first_val(runner_state.train_state.timesteps)
+        wandb_log(
+            wandb_run,
+            {"train/steps_per_second": steps_per_iter / dt},
+            step=current_timestep,
+            unstack=False,
+        )
+        assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
+
+        if step % log_interval == 0:
+            wandb_log(
+                wandb_run,
+                jax.device_get(add_prefix("train/", train_metrics)),
+                step=runner_state.train_state.timesteps,
+            )
+
+        if step % test_interval == 0:
+            start = time.time()
+            test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+            test_metrics = jax.block_until_ready(test_metrics)
+            dt = time.time() - start
+            test_steps = (
+                algo.config.TEST_NUM_ENVS
+                * algo.config.TEST_NUM_STEPS
+                * config.data_parallel_devices
+            )
+            wandb_log(
+                wandb_run,
+                {"test/steps_per_second": test_steps / dt},
+                step=current_timestep,
+                unstack=False,
+            )
+            logger.info(
+                "Test metrics at step %s: %s", step, test_metrics["returned_episode_returns"]
+            )
+            wandb_log(
+                wandb_run,
+                jax.device_get(add_prefix("test/", test_metrics)),
+                step=current_timestep,
+            )
+    if config.NUM_SEEDS == 1:
+        log_gif(algo, wandb_run, runner_state, current_timestep)
+    assert train_metrics is not None
+
+    test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+    logger.info("Final test metrics: %s", test_metrics["returned_episode_returns"])
+
+    wandb_log(
+        wandb_run,
+        jax.device_get(add_prefix("test/", test_metrics)),
+        step=runner_state.train_state.timesteps,
+    )
+    return Results(
+        runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
+    )
+
+
+def log_gif(
+    algo: Baseline,
+    wandb_run: WandbRuns,
+    runner_state: RunnerState,
+    current_timestep: int,
+):
+    env = algo.train_env
+    env_params = algo.train_env_params
+    num_steps = algo.config.NUM_STEPS  # note: Could actually be different here if we wanted to.
+    assert isinstance(runner_state.train_state.timesteps, jax.Array)
+    # TODO: IF we're in a 1d or 2d grid or something, then vmap / shard_map `algo.collect_full_transitions` accordingly
+    # shape = runner_state.train_state.timesteps.shape
+    # collect_transitions_fn = algo.collect_full_transitions
+
+    if isinstance(wandb_run, Sequence):
+        ...
+
+    transitions, env_states, infos = algo.collect_full_transitions(
+        train_state=runner_state.train_state,
+        env=env,
+        env_params=env_params,
+        epsilon=0.0,
+        rng=runner_state.rng,
+        num_steps=num_steps,
+        train=False,
+    )
+    # env_states: [num_steps, num_envs, ...]
+    env_index = 0
+    env_states_sequence: list[EnvState] = [
+        # (log_env_state)[step_index, env_index].env_state
+        jax.tree.map(operator.itemgetter((step_index, env_index)), env_states).env_state
+        for step_index in range(num_steps)
+    ]
+    rewards_sequence = transitions.reward[:, env_index]
+
+    # Other possibility: Get the list of images instead of trying to do things in-place with the Visualizer.
+    # from gymnax.visualize.vis_gym import render_env
+    # images = [
+    #     # Need to pass the base env (no vectorization)
+    #     render_env(
+    #         env=algo.env,
+    #         state=env_states.env_state[step_index, env_index],
+    #         params=algo.env_params,
+    #     )
+    #     for step_index in range(num_steps)
+    # ]
+    # video = wandb.Video(images, )
+    def make_fig(env_states_sequence, rewards_sequence, wandb_run):
+        vis = Visualizer(
+            algo.env,
+            algo.env_params,
+            state_seq_arg=env_states_sequence,
+            reward_seq_arg=rewards_sequence,
+        )
+        gif_path = Path(f"logs/{os.environ['SLURM_JOB_ID']}") / f"episode_{current_timestep}.gif"
+        logger.info(f"Saving gif to {gif_path}")
+        # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
+        # there.
+        gif_path.parent.mkdir(exist_ok=True, parents=True)
+        with contextlib.redirect_stderr(None):
+            vis.animate(str(gif_path))
+        plt.close(vis.fig)
+        assert not isinstance(wandb_run, Sequence)
+        wandb_run.log({"train/gif": wandb.Image(str(gif_path))}, step=current_timestep)
+
+
+def _first_val(v: int | jax.Array):
+    if not isinstance(v, jax.Array):
+        return v
+    if v.ndim == 0:
+        return v.item()
+    return v.flatten()[0].item()
 
 
 def wandb_log(

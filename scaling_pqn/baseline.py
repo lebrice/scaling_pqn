@@ -12,6 +12,7 @@ from typing import Any, Callable, Self, TypedDict
 import chex
 import flax
 import flax.linen
+import gymnax
 import hydra
 import jax
 import jax.experimental
@@ -1096,7 +1097,6 @@ class Baseline:
         network = self.network
         lr = self.lr
         max_grad_norm = self.config.MAX_GRAD_NORM
-
         observation_space = env.observation_space(env_params)
         obs = observation_space.sample(rng)
         done = jnp.zeros_like(obs, shape=(), dtype=bool)
@@ -1122,7 +1122,6 @@ class Baseline:
             optax.clip_by_global_norm(max_grad_norm),
             optax.radam(learning_rate=lr),
         )
-
         train_state = CustomTrainState.create(
             apply_fn=network.apply,
             params=network_variables["params"],
@@ -1210,6 +1209,11 @@ def render_episode[NetworkOutputT: NetworkOutput, TEnvParams: EnvParams](
     with contextlib.redirect_stderr(None):
         vis.animate(str(gif_path))
     plt.close(vis.fig)
+
+
+def foo(a: int):
+    assert isinstance(a, str)
+    print(a)
 
 
 if __name__ == "__main__":

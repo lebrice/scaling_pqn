@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import logging
 import typing
+import warnings
 from functools import partial
 from typing import Any
 
 import chex
+import gymnax
+import gymnax.environments.spaces
 import jax
 import jax.numpy as jnp
 from flax import struct
@@ -28,23 +31,69 @@ class Wrapper(Environment[TEnvState, TEnvParams]):
     """Base class for Gymnax wrappers."""
 
     def __init__(self, env: Environment):
-        self._env = env
-        self._env.observation_space
+        self.env = env
 
     def action_space(self, params: EnvParams | None = None):
-        return self._env.action_space(params)
+        # todo: fix the dtype issue that causes a numpy warning every time.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            # note: the craftax envs actually ignore the value of this argument.
+            return self.env.action_space(params)
 
     def observation_space(self, params: EnvParams | None = None):
         # note: the craftax envs actually ignore the value of this argument.
-        return self._env.observation_space(params or self.default_params)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            return self.env.observation_space(params or self.default_params)
 
     @property
     def default_params(self) -> EnvParams:
-        return self._env.default_params
+        return self.env.default_params
 
     # provide proxy access to regular attributes of wrapped object
     def __getattr__(self, name: str):
-        return getattr(self._env, name)
+        return getattr(self.env, name)
+
+    @partial(jax.jit, static_argnums=(0, 2))
+    def reset(self, rng, params=None):
+        return self.env.reset(rng, params)
+
+    @partial(jax.jit, static_argnums=(0, 4))
+    def step(
+        self,
+        rng: jax.Array,
+        state: EnvState,
+        action: jax.Array,
+        params: EnvParams | None = None,
+    ):
+        return self.env.step(rng, state, action, params)
+
+    def step_env(
+        self,
+        key: chex.PRNGKey,
+        state: TEnvState,
+        action: int | float | chex.Array,
+        params: TEnvParams,
+    ) -> tuple[chex.Array, TEnvState, jnp.ndarray, jnp.ndarray, dict[Any, Any]]:
+        """Environment-specific step transition."""
+        return self.env.step_env(key, state, action, params)
+
+    def reset_env(self, key: chex.PRNGKey, params: TEnvParams) -> tuple[chex.Array, TEnvState]:
+        """Environment-specific reset."""
+        return self.env.reset_env(key, params)
+
+
+class FixUserWarning(Wrapper):
+    """Fixes the dtype issue that causes a numpy warning every time the action space is sampled from."""
+
+    def action_space(self, params: EnvParams | None = None):
+        space = self.env.action_space(params)
+        if isinstance(space, gymnax.environments.spaces.Discrete):
+            space.dtype = jnp.int32
+        return space
+
+    # def observation_space(self, params: EnvParams | None = None):
+    #     return self.env.observation_space(params)
 
 
 class BatchEnvWrapper(Wrapper):
@@ -59,8 +108,8 @@ class BatchEnvWrapper(Wrapper):
 
         self.num_envs = num_envs
 
-        self.reset_fn = jax.vmap(self._env.reset, in_axes=(0, None))
-        self.step_fn = jax.vmap(self._env.step, in_axes=(0, 0, 0, None))
+        self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
+        self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, rng, params=None):
@@ -93,7 +142,7 @@ class AutoResetEnvWrapper(Wrapper):
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, key: jax.Array, params: EnvParams | None = None):
-        return self._env.reset(key, params)
+        return self.env.reset(key, params)
 
     @partial(jax.jit, static_argnums=(0, 4))
     def step(
@@ -104,10 +153,10 @@ class AutoResetEnvWrapper(Wrapper):
         params: EnvParams | None = None,
     ):
         rng, _rng = jax.random.split(rng)
-        obs_st, state_st, reward, done, info = self._env.step(_rng, state, action, params)
+        obs_st, state_st, reward, done, info = self.env.step(_rng, state, action, params)
 
         rng, _rng = jax.random.split(rng)
-        obs_re, state_re = self._env.reset(_rng, params)
+        obs_re, state_re = self.env.reset(_rng, params)
 
         # Auto-reset environment based on termination
         def auto_reset(done, state_re, state_st, obs_re, obs_st):
@@ -151,8 +200,8 @@ class OptimisticResetVecEnvWrapper(Wrapper):
 
         self.num_resets = self.num_envs // reset_ratio
 
-        self.reset_fn = jax.vmap(self._env.reset, in_axes=(0, None))
-        self.step_fn = jax.vmap(self._env.step, in_axes=(0, 0, 0, None))
+        self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
+        self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, rng: jax.Array, params: EnvParams | None = None):
@@ -226,7 +275,7 @@ class LogWrapper(Wrapper):
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, key: chex.PRNGKey, params: EnvParams | None = None):
-        obs, env_state = self._env.reset(key, params)
+        obs, env_state = self.env.reset(key, params)
         state = LogEnvState(env_state, 0.0, 0, 0.0, 0, 0)
         return obs, state
 
@@ -238,7 +287,7 @@ class LogWrapper(Wrapper):
         action: int | float,
         params: EnvParams | None = None,
     ):
-        obs, env_state, reward, done, info = self._env.step(key, state.env_state, action, params)
+        obs, env_state, reward, done, info = self.env.step(key, state.env_state, action, params)
         new_episode_return = state.episode_returns + reward
         new_episode_length = state.episode_lengths + 1
         state = LogEnvState(

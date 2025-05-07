@@ -1,6 +1,2 @@
 # todo: this returns a tuple of (env, env_params).
-_target_: operator.getitem
-_args_:
-  - _target_: gymnax.make
-    env_id: CartPole-v1
-  - 0
+_target_: gymnax.environments.classic_control.cartpole.CartPole
