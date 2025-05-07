@@ -3,25 +3,21 @@ import dataclasses
 import functools
 import inspect
 import logging
-from pathlib import Path
 import sys
 import typing
-from functools import partial
-from typing import Any, Callable, Self, TypedDict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Self, TypedDict
 
 import chex
 import flax
 import flax.linen
-import gymnax
 import hydra
 import jax
 import jax.experimental
 import jax.numpy as jnp
-from matplotlib import pyplot as plt
 import numpy as np
 import optax
-import wandb
-from flax.training.train_state import TrainState
 from gymnax.environments.environment import (  # noqa
     Environment,
     EnvParams,
@@ -29,9 +25,10 @@ from gymnax.environments.environment import (  # noqa
     TEnvParams,
     TEnvState,
 )
+from gymnax.visualize.visualizer import Visualizer
+from matplotlib import pyplot as plt
 from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
-from gymnax.visualize.visualizer import Visualizer
 
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
@@ -40,7 +37,7 @@ from scaling_pqn.craftax_wrappers import (
     OptimisticResetVecEnvWrapper,
 )
 from scaling_pqn.networks.network import NetworkOutput
-from scaling_pqn.networks.rnn import RNNQNetwork, RnnNetworkOutput, TrainStateWithBatchStats
+from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
 from scaling_pqn.utils import (
     get_mesh_axis_size,
     register_dataclass,
@@ -752,6 +749,7 @@ class Baseline:
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
+                train=False,
             ),
             init=(expl_state, _rng),
             xs=jnp.arange(config.NUM_STEPS),
@@ -925,11 +923,15 @@ class Baseline:
         agent_in: tuple[jax.Array, jax.Array, jax.Array],
         hs: Any,
     ):
+        # todo: why is there a distinction between agent_in and `minibatch`?
+        # What's in each again?
         network = self.network
-        (_, q_vals), updates = partial(network.apply, train=True, mutable=["batch_stats"])(
+        (_, q_vals), updates = network.apply(
             {"params": params, "batch_stats": train_state.batch_stats},
             hs,
             *agent_in,
+            train=True,
+            mutable=["batch_stats"],
         )  # (num_steps, batch_size, num_actions)
 
         # lambda returns are computed using NUM_STEPS as the horizon, and optimizing from t=0 to NUM_STEPS-1
@@ -1130,15 +1132,14 @@ class Baseline:
         )
         return train_state
 
-    def collect_full_transitions[TEnvParams: EnvParams](
+    def collect_full_transitions(
         self,
         train_state: CustomTrainState,
-        env: Environment[EnvState, TEnvParams],
-        env_params: TEnvParams,
+        env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
+        env_params: EnvParams,
         epsilon: float,
         rng: chex.PRNGKey,
         num_steps: int,
-        train: bool = False,
     ):
         # Assuming that the environment is wrapped with some vectorization wrapper.
         num_envs: int | None = getattr(env, "num_envs", None)
@@ -1147,13 +1148,16 @@ class Baseline:
             env_key=rng, env=env, env_params=env_params, network=self.network, num_envs=num_envs
         )
 
-        def _step_and_return_env_state(expl_state_and_rng, _unused_step_index):
+        def _step_and_return_env_state(
+            expl_state_and_rng: tuple[ExplorationState, chex.PRNGKey],
+            _unused_step_index: jax.Array,
+        ):
             (expl_state, rng), (transition, info) = self._step_env(
                 expl_state_and_rng,
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
-                train=train,
+                train=False,  # always collecting in 'train' mode for now (TODO: check when `train=True` would make sense to use.)
             )
             return (expl_state, rng), (transition, expl_state.env_state, info)
 

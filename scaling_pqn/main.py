@@ -11,8 +11,9 @@ import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate
 
+import einops
 import hydra
 import hydra_zen
 import jax
@@ -41,6 +42,7 @@ from scaling_pqn.baseline import (
     RunnerState,
 )
 from scaling_pqn.config import Config
+from scaling_pqn.craftax_wrappers import LogEnvState
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.visualizer import Visualizer
 
@@ -615,19 +617,21 @@ def log_gif(
     wandb_run: WandbRuns,
     runner_state: RunnerState,
     current_timestep: int,
+    log_dir: Path,
 ):
     env = algo.train_env
     env_params = algo.train_env_params
     num_steps = algo.config.NUM_STEPS  # note: Could actually be different here if we wanted to.
     assert isinstance(runner_state.train_state.timesteps, jax.Array)
-    # TODO: IF we're in a 1d or 2d grid or something, then vmap / shard_map `algo.collect_full_transitions` accordingly
+    # TODO: IF we're in a 1d or 2d grid of seeds or something, then we need to vmap / shard_map
+    # `algo.collect_full_transitions` accordingly.
     # shape = runner_state.train_state.timesteps.shape
     # collect_transitions_fn = algo.collect_full_transitions
 
     if isinstance(wandb_run, Sequence):
         ...
 
-    transitions, env_states, infos = algo.collect_full_transitions(
+    transitions, env_states, _infos = jax.jit(algo.collect_full_transitions)(
         train_state=runner_state.train_state,
         env=env,
         env_params=env_params,
@@ -637,13 +641,10 @@ def log_gif(
         train=False,
     )
     # env_states: [num_steps, num_envs, ...]
-    env_index = 0
-    env_states_sequence: list[EnvState] = [
-        # (log_env_state)[step_index, env_index].env_state
-        jax.tree.map(operator.itemgetter((step_index, env_index)), env_states).env_state
-        for step_index in range(num_steps)
-    ]
-    rewards_sequence = transitions.reward[:, env_index]
+    if isinstance(env_states, LogEnvState):
+        env_states = env_states.env_state
+    else:
+        assert isinstance(env_states, EnvState)
 
     # Other possibility: Get the list of images instead of trying to do things in-place with the Visualizer.
     # from gymnax.visualize.vis_gym import render_env
@@ -657,23 +658,41 @@ def log_gif(
     #     for step_index in range(num_steps)
     # ]
     # video = wandb.Video(images, )
-    def make_fig(env_states_sequence, rewards_sequence, wandb_run):
+    def make_fig(
+        grid_pos: tuple[int, ...], wandb_run: Run, env_states: EnvState, rewards: jax.Array
+    ):
+        env_index = 0
+        env_states_sequence: list[EnvState] = [
+            # (log_env_state)[step_index, env_index].env_state
+            jax.tree.map(operator.itemgetter((step_index, env_index)), env_states)
+            for step_index in range(num_steps)
+        ]
+        rewards_sequence = transitions.reward[:, env_index]
+
         vis = Visualizer(
             algo.env,
             algo.env_params,
             state_seq_arg=env_states_sequence,
             reward_seq_arg=rewards_sequence,
         )
-        gif_path = Path(f"logs/{os.environ['SLURM_JOB_ID']}") / f"episode_{current_timestep}.gif"
+        gif_path = log_dir / f"step_{current_timestep}.gif"
         logger.info(f"Saving gif to {gif_path}")
         # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
         # there.
         gif_path.parent.mkdir(exist_ok=True, parents=True)
         with contextlib.redirect_stderr(None):
-            vis.animate(str(gif_path))
+            vis.animate(save_fname=str(gif_path))
         plt.close(vis.fig)
         assert not isinstance(wandb_run, Sequence)
-        wandb_run.log({"train/gif": wandb.Image(str(gif_path))}, step=current_timestep)
+        return {"train/gif": wandb.Image(str(gif_path))}
+
+    map_fn_and_log_to_wandb(
+        wandb_run,
+        make_fig,
+        env_states,
+        transitions.rewards,
+        step=current_timestep,
+    )
 
 
 def _first_val(v: int | jax.Array):
@@ -714,6 +733,55 @@ def wandb_log(
                 metrics_i = metrics
             # Recurse
             wandb_log(wandb_run, metrics_i, step, unstack=unstack)
+
+
+def map_fn_and_log_to_wandb[**P](
+    wandb_run: WandbRuns,
+    step: jax.Array | int,
+    fn: Callable[Concatenate[tuple[int, ...], P], dict[str, Any]],
+    *args: P.args,
+    **kwargs: P.kwargs,
+):
+    """Map a function over the (sliced) arg and kwargs and log the results to wandb.
+
+    `fn` should be a function that takes a grid position (tuple of ints) in addition
+    to args and kwargs, then return a dictionary of metrics to log to wandb.
+
+    - If `wandb_run` is a single run, the function will be called with an empty
+      tuple as first argument and the args and kwargs unchanged.
+    - If `wandb_run` is a list of runs, the function will be called with the
+      current position in the grid as the first argument, followed by the sliced
+      args and kwargs.
+
+    This works recursively, so the `wandb_run` can be a list of list of wandb runs, etc.
+    """
+    # Assume it's the same timestep for all runs, otherwise things might be tricky.
+    if not isinstance(step, int):
+        step = _first_val(step)
+        assert isinstance(step, int)
+
+    def log_fn[**P2](
+        wandb_run: WandbRuns,
+        grid_pos: tuple[int, ...],
+        fn: Callable[Concatenate[tuple[int, ...], P2], dict[str, Any]],
+        *args: P2.args,
+        **kwargs: P2.kwargs,
+    ):
+        if not isinstance(wandb_run, Sequence):
+            metrics = fn(grid_pos, *args, **kwargs)
+            # Base case: single run, single metric.
+            logger.debug(
+                "Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step
+            )
+            wandb_run.log(metrics, step=step)
+            return
+        for i, wandb_run in enumerate(wandb_run):
+            args_i = jax.tree.map(operator.itemgetter(i), args)
+            kwargs_i = jax.tree.map(operator.itemgetter(i), kwargs)
+            # Recurse
+            log_fn(wandb_run, grid_pos + (i,), fn, *args_i, **kwargs_i)
+
+    log_fn(wandb_run, (), fn, *args, **kwargs)
 
 
 def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
