@@ -13,7 +13,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Concatenate
 
-import einops
 import hydra
 import hydra_zen
 import jax
@@ -502,6 +501,14 @@ def main_loop(
     rng: jax.Array,
     test_rng: jax.Array,
 ) -> Results:
+    # todo: Add a log_dir argument, or use the wandb_run.dir ?
+    base_log_dir = Path(f"logs/{os.environ['SLURM_JOB_ID']}")
+
+    def get_log_dir(grid_pos: tuple[int, ...]) -> Path:
+        # Also works fine with empty grid_pos: gives the base log dir.
+        suffix = "_".join(map(str, grid_pos))
+        return base_log_dir / suffix
+
     runner_state = time_fn(initial_state)(rng)
     assert isinstance(runner_state, RunnerState)
     current_timestep = int(_first_val(runner_state.train_state.timesteps))
@@ -531,7 +538,7 @@ def main_loop(
         step=current_timestep,
     )
     if config.NUM_SEEDS == 1:
-        log_gif(algo, wandb_run, runner_state, current_timestep)
+        log_gif(algo, wandb_run, runner_state, current_timestep, get_log_dir=get_log_dir)
 
     train_metrics = None
 
@@ -596,7 +603,7 @@ def main_loop(
                 step=current_timestep,
             )
     if config.NUM_SEEDS == 1:
-        log_gif(algo, wandb_run, runner_state, current_timestep)
+        log_gif(algo, wandb_run, runner_state, current_timestep, get_log_dir=get_log_dir)
     assert train_metrics is not None
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
@@ -617,7 +624,8 @@ def log_gif(
     wandb_run: WandbRuns,
     runner_state: RunnerState,
     current_timestep: int,
-    log_dir: Path,
+    get_log_dir: Callable[[tuple[int, ...]], Path],
+    wandb_log_key: str = "train/gif",
 ):
     env = algo.train_env
     env_params = algo.train_env_params
@@ -646,35 +654,36 @@ def log_gif(
     else:
         assert isinstance(env_states, EnvState)
 
-    # Other possibility: Get the list of images instead of trying to do things in-place with the Visualizer.
-    # from gymnax.visualize.vis_gym import render_env
-    # images = [
-    #     # Need to pass the base env (no vectorization)
-    #     render_env(
-    #         env=algo.env,
-    #         state=env_states.env_state[step_index, env_index],
-    #         params=algo.env_params,
-    #     )
-    #     for step_index in range(num_steps)
-    # ]
-    # video = wandb.Video(images, )
     def make_fig(
         grid_pos: tuple[int, ...], wandb_run: Run, env_states: EnvState, rewards: jax.Array
     ):
+        # IDEA: Make a NxN grid of gifs maybe? Or perhaps that's too heavy?
         env_index = 0
         env_states_sequence: list[EnvState] = [
             # (log_env_state)[step_index, env_index].env_state
             jax.tree.map(operator.itemgetter((step_index, env_index)), env_states)
             for step_index in range(num_steps)
         ]
-        rewards_sequence = transitions.reward[:, env_index]
-
+        rewards_sequence = rewards[:, env_index]
+        # Other possibility: Get the list of images instead of trying to do things in-place with the Visualizer.
+        # from gymnax.visualize.vis_gym import render_env
+        # images = [
+        #     # Need to pass the base env (no vectorization)
+        #     render_env(
+        #         env=algo.env,
+        #         state=env_states.env_state[step_index, env_index],
+        #         params=algo.env_params,
+        #     )
+        #     for step_index in range(num_steps)
+        # ]
+        # video = wandb.Video(images, )
         vis = Visualizer(
             algo.env,
             algo.env_params,
             state_seq_arg=env_states_sequence,
             reward_seq_arg=rewards_sequence,
         )
+        log_dir = get_log_dir(grid_pos)
         gif_path = log_dir / f"step_{current_timestep}.gif"
         logger.info(f"Saving gif to {gif_path}")
         # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
@@ -684,7 +693,7 @@ def log_gif(
             vis.animate(save_fname=str(gif_path))
         plt.close(vis.fig)
         assert not isinstance(wandb_run, Sequence)
-        return {"train/gif": wandb.Image(str(gif_path))}
+        return {wandb_log_key: wandb.Image(str(gif_path))}
 
     map_fn_and_log_to_wandb(
         wandb_run,
