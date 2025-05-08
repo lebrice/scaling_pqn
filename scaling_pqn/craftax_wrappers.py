@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import functools
 import logging
 import typing
-import warnings
+from ast import TypeVar
 from functools import partial
-from typing import Any
+from typing import Any, Generic
 
 import chex
 import gymnax
@@ -13,6 +14,7 @@ import jax
 import jax.numpy as jnp
 from flax import struct
 from gymnax.environments.environment import Environment, EnvParams, EnvState, TEnvParams, TEnvState
+from typing_extensions import TypeVar
 
 if typing.TYPE_CHECKING:
     # from craftax.craftax.craftax_state import EnvParams, EnvState
@@ -25,18 +27,23 @@ else:
 
 logger = logging.getLogger(__name__)
 # idea: make this a frozen dataclass.
+EnvType = TypeVar("EnvType", bound=Environment, default=Environment)
 
 
-class Wrapper(Environment[TEnvState, TEnvParams]):
+class Wrapper(Environment[TEnvState, TEnvParams], Generic[TEnvState, TEnvParams, EnvType]):
     """Base class for Gymnax wrappers."""
 
-    def __init__(self, env: Environment):
+    def __init__(self, env: EnvType):
         self.env = env
 
     @property
     def name(self) -> str:
         """Environment name."""
         return self.env.name
+
+    @property
+    def unwrapped(self) -> EnvType:
+        return _unwrap_with_attr(self.env, "env")
 
     @property
     def default_params(self) -> EnvParams:
@@ -48,17 +55,19 @@ class Wrapper(Environment[TEnvState, TEnvParams]):
         raise NotImplementedError
 
     def action_space(self, params: EnvParams | None = None):
-        # todo: fix the dtype issue that causes a numpy warning every time.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            # note: the craftax envs actually ignore the value of this argument.
-            return self.env.action_space(params)
+        # note: the craftax envs actually ignore the value of this argument.
+        space = self.env.action_space(params)
+        if isinstance(space, gymnax.environments.spaces.Discrete):
+            # Fixes the dtype issue that causes a jax warning every time the action space is sampled from.
+            space.dtype = jnp.int32
+        return space
 
     def observation_space(self, params: EnvParams | None = None):
         # note: the craftax envs actually ignore the value of this argument.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            return self.env.observation_space(params or self.default_params)
+        space = self.env.observation_space(params or self.env.default_params)
+        if isinstance(space, gymnax.environments.spaces.Discrete):
+            space.dtype = jnp.int32
+        return space
 
     def get_obs(  # type: ignore[override]
         self,
@@ -116,20 +125,85 @@ class Wrapper(Environment[TEnvState, TEnvParams]):
         return self.env.reset_env(key, params)
 
 
-class FixUserWarning(Wrapper):
-    """Fixes the dtype issue that causes a numpy warning every time the action space is sampled from."""
+def unwrap_env_state(env_state: LogEnvState | EnvState) -> EnvState:
+    return _unwrap_with_attr(env_state, "env_state")
 
-    def action_space(self, params: EnvParams | None = None):
-        space = self.env.action_space(params)
-        if isinstance(space, gymnax.environments.spaces.Discrete):
-            space.dtype = jnp.int32
+
+def unwrap_env_params(env_state: EnvParams) -> EnvParams:
+    return _unwrap_with_attr(env_state, "env_params")
+
+
+def _unwrap_with_attr(obj_wrapper: Any, attribute: str) -> Any:
+    while hasattr(obj_wrapper, attribute):
+        obj_wrapper = getattr(obj_wrapper, attribute)
+    return obj_wrapper
+
+
+class VectorizedEnvWrapper(Wrapper[TEnvState, TEnvParams, EnvType]):
+    def __init__(
+        self,
+        env: EnvType,
+        num_envs: int,
+    ):
+        super().__init__(env)
+
+        self.num_envs = num_envs
+        # idea: Could we vmap and replace a method on `self` instead of creating a new attribute?
+        # self.reset_env = jax.vmap(self.reset_env, in_axes=(0, None))
+        # self.step_env = jax.vmap(self.step_env, in_axes=(0, 0, 0, None))
+
+        self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
+        self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
+
+    def observation_space(
+        self, params: EnvParams | None = None
+    ) -> gymnax.environments.spaces.Space:
+        space = super().observation_space(params)
+        space = _batch_space(space, self.num_envs)
         return space
 
-    # def observation_space(self, params: EnvParams | None = None):
-    #     return self.env.observation_space(params)
+    def action_space(self, params: EnvParams | None = None) -> gymnax.environments.spaces.Space:
+        space = super().action_space(params)
+        space = _batch_space(space, self.num_envs)
+        return space
 
 
-class BatchEnvWrapper(Wrapper):
+@functools.singledispatch
+def _batch_space[SpaceType: gymnax.environments.spaces.Space](
+    space: SpaceType, num_envs: int
+) -> SpaceType:
+    raise NotImplementedError(f"Unsupported space type: {type(space)}")
+
+
+@_batch_space.register
+def _(space: gymnax.environments.spaces.Discrete, num_envs: int):
+    space = type(space)(num_categories=space.n)
+    # Annoyingly, `shape` isn't an argument and the space isn't a dataclass, so we can't use dataclasses.replace,
+    # we have to modify this object in-place.
+    space.shape = (num_envs,) + space.shape  # type: ignore
+    return space
+
+
+@_batch_space.register
+def _(space: gymnax.environments.spaces.Box, num_envs: int):
+    return type(space)(
+        low=space.low, high=space.high, shape=(num_envs,) + space.shape, dtype=space.dtype
+    )
+
+
+@_batch_space.register
+def _(space: gymnax.environments.spaces.Dict, num_envs: int):
+    assert isinstance(space.spaces, dict)
+    return type(space)({k: _batch_space(v, num_envs) for k, v in space.spaces.items()})
+
+
+@_batch_space.register
+def _(space: gymnax.environments.spaces.Tuple, num_envs: int):
+    assert isinstance(space.spaces, tuple)
+    return type(space)([_batch_space(space_i, num_envs) for space_i in space.spaces])
+
+
+class BatchEnvWrapper(VectorizedEnvWrapper):
     """Batches reset and step functions."""
 
     def __init__(
@@ -137,10 +211,7 @@ class BatchEnvWrapper(Wrapper):
         env: CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset | LogWrapper,
         num_envs: int,
     ):
-        super().__init__(env)
-
-        self.num_envs = num_envs
-
+        super().__init__(env, num_envs=num_envs)
         self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
         self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
 
@@ -166,6 +237,7 @@ class BatchEnvWrapper(Wrapper):
         return obs, state, reward, done, info
 
 
+## Apparently unused?
 class AutoResetEnvWrapper(Wrapper):
     """Provides standard auto-reset functionality, providing the same behaviour as Gymnax-
     default."""
@@ -203,7 +275,7 @@ class AutoResetEnvWrapper(Wrapper):
         return obs, state, reward, done, info
 
 
-class OptimisticResetVecEnvWrapper(Wrapper):
+class OptimisticResetVecEnvWrapper(VectorizedEnvWrapper):
     """Provides efficient 'optimistic' resets.
 
     The wrapper also necessarily handles the batching of environment steps and resetting.
@@ -217,7 +289,7 @@ class OptimisticResetVecEnvWrapper(Wrapper):
         num_envs: int,
         reset_ratio: int,
     ):
-        super().__init__(env)
+        super().__init__(env, num_envs=num_envs)
         # more explicit version of this:
         # reset_ratio = min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS)
         if reset_ratio > num_envs:
@@ -228,13 +300,11 @@ class OptimisticResetVecEnvWrapper(Wrapper):
         elif num_envs % reset_ratio != 0:
             raise RuntimeError("Reset ratio must perfectly divide num envs.")
 
-        self.num_envs = num_envs
         self.reset_ratio = reset_ratio
-
         self.num_resets = self.num_envs // reset_ratio
 
-        self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
-        self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
+        # self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
+        # self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, rng: jax.Array, params: EnvParams | None = None):
@@ -262,6 +332,9 @@ class OptimisticResetVecEnvWrapper(Wrapper):
         rng, _rng = jax.random.split(rng)
         reset_indexes = jnp.arange(self.num_resets).repeat(self.reset_ratio)
 
+        # TODO: This seems to ignore the following warning about ill-defined behavior of jax.random.choice!
+        # warning: If p has fewer non-zero elements than the requested number of samples, as specified in shape,
+        # and replace=False, the output of this function is ill-defined. Please make sure to use appropriate inputs.
         being_reset = jax.random.choice(
             _rng,
             jnp.arange(self.num_envs),
@@ -269,6 +342,13 @@ class OptimisticResetVecEnvWrapper(Wrapper):
             p=done,
             replace=False,
         )
+        assert isinstance(done, jax.Array)
+        # jax.debug.print(
+        #     "Non-zero dones: {}, done of envs being reset: {}",
+        #     done.sum(),
+        #     jnp.sum(done, where=being_reset),
+        # )
+        # BUG: `being_reset` has sometimes much higher non-zero values than
         reset_indexes = reset_indexes.at[being_reset].set(jnp.arange(self.num_resets))
 
         obs_re = obs_re[reset_indexes]

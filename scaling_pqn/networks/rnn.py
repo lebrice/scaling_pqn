@@ -16,6 +16,9 @@ from flax.training.train_state import TrainState
 from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment
 
+from scaling_pqn.craftax_wrappers import (
+    VectorizedEnvWrapper,
+)
 from scaling_pqn.networks.layers import BatchRenorm
 from scaling_pqn.utils import register_dataclass
 
@@ -176,20 +179,26 @@ class RNNQNetwork(nn.Module):
             for _ in range(self.num_rnn_layers)
         ]
 
-    def initialize_carry_2(self, rng: chex.PRNGKey, env: Environment, env_params: EnvParams):
+    def initialize_carry_2(
+        self,
+        rng: chex.PRNGKey,
+        env: VectorizedEnvWrapper,
+        env_params: EnvParams,
+    ):
         """Initialize the "carry" (dataclass) used when stepping through the env with scan."""
-        # could eventually need a network seed for this init.
-        observation_space = env.observation_space(env_params)
-        assert isinstance(observation_space, gymnax.environments.spaces.Box)
-        observation = observation_space.sample(rng)
+        # could eventually need a network seed for this init (in addition to the env seed?)
+        num_envs = env.num_envs
+
         action_space = env.action_space(env_params)
-        assert isinstance(action_space, gymnax.environments.spaces.Discrete)
+        assert isinstance(action_space, gymnax.environments.spaces.Discrete), action_space
+        assert action_space.shape == (num_envs,)
         action = action_space.sample(rng)
+
         return RnnNetworkOutput(
             hidden=[
                 nn.OptimizedLSTMCell(
                     self.hidden_size, parent=None, dtype=self.dtype
-                ).initialize_carry(rng, input_shape=(self.hidden_size,))
+                ).initialize_carry(rng, input_shape=(num_envs, self.hidden_size))
                 for _layer_index in range(self.num_rnn_layers)
             ],
             action=jnp.zeros_like(action),

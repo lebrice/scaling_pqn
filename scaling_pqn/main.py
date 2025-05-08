@@ -183,13 +183,13 @@ def single_run(
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
     update_step = algo.update_step
-    collect_transitions = algo.collect_full_transitions
+    collect_transitions = algo.collect_transitions
 
     if config.jit:
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
         update_step = jax.jit(update_step)
-        collect_transitions = jax.jit(algo.collect_full_transitions)
+        collect_transitions = jax.jit(algo.collect_transitions)
 
     test_seed = config.SEED + 123
     rng = jax.random.key(config.SEED)
@@ -225,7 +225,7 @@ def run_multiple_seeds_vmap(
     update_step = algo.update_step
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
-    collect_transitions = algo.collect_full_transitions
+    collect_transitions = algo.collect_transitions
 
     # Vmap to run multiple seeds in parallel.
     update_step = jax.vmap(update_step, in_axes=(0, None))
@@ -237,7 +237,7 @@ def run_multiple_seeds_vmap(
         update_step = jax.jit(update_step)
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
-        collect_transitions = jax.jit(algo.collect_full_transitions)
+        collect_transitions = jax.jit(algo.collect_transitions)
 
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
@@ -284,19 +284,19 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     update_step = algo.update_step
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
-    collect_transitions = algo.collect_full_transitions
+    collect_transitions = algo.collect_transitions
 
     # Vmap to run multiple seeds in parallel on each device
     update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    collect_transitions = jax.vmap(algo.collect_full_transitions, in_axes=(None, 0, None))
+    collect_transitions = jax.vmap(algo.collect_transitions, in_axes=(None, 0, None))
 
     # Pmap to run on multiple devices
     update_step = jax.pmap(update_step, in_axes=(0, None))
     initial_state = jax.pmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.pmap(get_test_metrics, in_axes=(0, None))
-    collect_transitions = jax.pmap(algo.collect_full_transitions, in_axes=(None, 0, None))
+    collect_transitions = jax.pmap(algo.collect_transitions, in_axes=(None, 0, None))
 
     if not config.jit:
         logger.warning(f"Ignoring {config.jit=} because jax.pmap already jits the functions.")
@@ -426,7 +426,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.size))
 
         transitions, env_stats, infos = shard_map(
-            algo.collect_full_transitions,
+            algo.collect_transitions,
             mesh=mesh,
             in_specs=(
                 PartitionSpec("batch"),  # Different rng across devices.
@@ -708,6 +708,7 @@ def log_gif(
         # num_steps,  # num_steps=
         # False,  # train=
     )
+    logger.info("Actions during this: %s", transitions.action[:, 0])
     # env_states: [num_steps, num_envs, ...]
     if isinstance(env_states, LogEnvState):
         env_states = env_states.env_state

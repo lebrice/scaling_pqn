@@ -17,6 +17,15 @@ from gymnax.visualize.visualizer import Visualizer as GymnaxVisualizer
 
 from scaling_pqn.craftax_wrappers import Wrapper
 
+intervals: dict[str, int] = {
+    "Acrobot-v1": 50,
+    "CartPole-v1": 50,
+    "Pendulum-v1": 50,
+    "MountainCar-v0": 50,
+    "MountainCarContinuous-v0": 50,
+}
+"""Delay between frames in milliseconds for specific environments."""
+
 
 class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
     def __init__(
@@ -31,6 +40,7 @@ class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
         self.env_params = env_params_arg
         self.state_seq = state_seq_arg
         self.reward_seq = reward_seq_arg
+        self.interval = intervals.get(self.env.name, int(1000 / 24))  # 24 fps by default?
 
     def init(self):
         if self.env.name in [

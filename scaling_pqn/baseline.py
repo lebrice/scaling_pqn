@@ -12,6 +12,8 @@ from typing import Any, Self, TypedDict
 import chex
 import flax
 import flax.linen
+import gymnax
+import gymnax.environments.spaces
 import hydra
 import jax
 import jax.experimental
@@ -35,6 +37,7 @@ from scaling_pqn.craftax_wrappers import (
     LogEnvState,
     LogWrapper,
     OptimisticResetVecEnvWrapper,
+    VectorizedEnvWrapper,
 )
 from scaling_pqn.networks.network import NetworkOutput
 from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
@@ -113,25 +116,22 @@ class ExplorationState:
     def init(
         cls,
         env_key: chex.PRNGKey,
-        env: Static[BatchEnvWrapper | OptimisticResetVecEnvWrapper],
+        env: Static[VectorizedEnvWrapper],
         env_params: Static[EnvParams],
         network: Static[RNNQNetwork],
-        num_envs: Static[int],
+        # num_envs: Static[int],
     ):
+        assert env.num_envs
         # rng, env_key = jax.random.split(rng)
         _initial_obs, _initial_env_state = env.reset(env_key, env_params)
         # network_init_key = jax.random.split(env_key, num_envs)
-        net_key = env_key  # NOTE: might want to separate these two if at some point the network carry becomes non-zero
+        net_key = env_key  # NOTE: might want to separate these two if at some point the network carry becomes random
         return ExplorationState(
-            # todo: could eventually need a `network_init_key`
-            network_output=jax.vmap(
-                lambda rng: network.initialize_carry_2(rng, env=env, env_params=env_params)
-            )(jax.random.split(net_key, num_envs)),
+            network_output=network.initialize_carry_2(net_key, env=env, env_params=env_params),
             obs=_initial_obs,
-            done=jnp.zeros((num_envs), dtype=bool),
-            action=jnp.zeros((num_envs), dtype=int),
             env_state=_initial_env_state,
-            # rng=rng,
+            done=jnp.zeros((env.num_envs,), dtype=bool),
+            action=jnp.zeros((env.num_envs,), dtype=int),
         )
 
 
@@ -253,9 +253,9 @@ class Baseline:
     base_test_env_params: EnvParams
 
     # Wrapped environments:
-    train_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
+    train_env: Static[VectorizedEnvWrapper]
     train_env_params: EnvParams
-    test_env: Static[OptimisticResetVecEnvWrapper | BatchEnvWrapper]
+    test_env: Static[VectorizedEnvWrapper]
     test_env_params: EnvParams
 
     config: AlgoConfig
@@ -389,6 +389,8 @@ class Baseline:
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
             )
         else:
+            # NOTE: If we didn't change the `auto_reset` argument to `make_craftax_env_from_name`, we would have to use this:
+            # env = AutoResetEnvWrapper(env)
             train_env = BatchEnvWrapper(train_env, num_envs=config.NUM_ENVS)
             test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
         return train_env, train_env_params, test_env, test_env_params
@@ -397,7 +399,9 @@ class Baseline:
     def make_network(
         cls, env: Environment[EnvState, TEnvParams], env_params: TEnvParams, config: AlgoConfig
     ):
-        action_dim = env.action_space(env_params).n
+        action_space = env.action_space(env_params)
+        assert isinstance(action_space, gymnax.environments.spaces.Discrete)
+        action_dim = action_space.n
         # NOTE: For now, we assume that the network initialization gives us a "stateless" class (doesn't
         # create any weights or do rng-dependent things).
         # todo: Move this network initialization into the `initial_state` perhaps, so that we can
@@ -467,7 +471,7 @@ class Baseline:
         # jax.debug.print("Computing initial state with rng={} and env_seed={}", rng, env_seed)
 
         config = self.config
-        env = self.train_env
+        train_env = self.train_env
         env_params = self.train_env_params
         # test_env = self.test_env
         network = self.network
@@ -492,18 +496,21 @@ class Baseline:
         # rng, _rng = jax.random.split(rng)
         expl_state = ExplorationState.init(
             env_key=initial_env_reset_key,
-            env=env,
+            env=train_env,
             env_params=env_params,
             network=network,
-            num_envs=config.NUM_ENVS,
         )
 
         # step randomly to have the initial memory window
-        # TODO: Issues here with sharding:
+        # TODO: Issues here with shard_map when `check_rep=True` (or unset):
         # "Scan carry input and output got mismatched replication types
         #     [None, None, None, None, None, None, None]
         # and [{'batch', 'seed'}, None, None, None, None, None, None].
-        (expl_state, env_rng_after_exploration), memory_transitions = jax.lax.scan(
+        assert expl_state.network_output.action.shape == (train_env.num_envs,), (
+            train_env,
+            expl_state.network_output.action.shape,
+        )
+        (expl_state, env_rng_after_exploration), (memory_transitions, _infos) = jax.lax.scan(
             lambda expl_state_and_rng, _update_index: self._random_step(
                 expl_state_and_rng, _update_index, train_state=train_state
             ),
@@ -556,7 +563,6 @@ class Baseline:
                 env=test_env,
                 env_params=env_params,
                 network=network,
-                num_envs=config.TEST_NUM_ENVS,
             ),
             # ExplorationState(
             #     hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state
@@ -587,14 +593,14 @@ class Baseline:
         )
         return done_infos
 
-    # todo: understand why this is a different function (does basically the same as step_env no?)
+    # todo: understand why this is a different function (does basically the same as step_env but with epsilon=0, no?)
     def _greedy_env_step(
         self,
         step_state: tuple[ExplorationState, chex.PRNGKey],
         _unused_step_index: jax.Array,
         *,
         train_state: CustomTrainState,
-        env: Environment[EnvState, TEnvParams],
+        env: VectorizedEnvWrapper[EnvState, TEnvParams],
         env_params: TEnvParams,
         num_envs: int,
         epsilon: float,
@@ -602,9 +608,7 @@ class Baseline:
         expl_state, rng = step_state
         env_state = expl_state.env_state
         rng, rng_a, rng_s = jax.random.split(rng, 3)
-        random_action = jax.vmap(env.action_space(env_params).sample)(
-            jax.random.split(rng_a, num_envs)
-        )
+        random_action = env.action_space(env_params).sample(rng_a)
         network_action, network_outputs = self.get_action(
             obs=expl_state.obs,
             done=expl_state.done,
@@ -661,6 +665,14 @@ class Baseline:
         *,
         train_state: CustomTrainState,
     ):
+        return self._step_env(
+            carry,
+            _unused_step_index,
+            train_state=train_state,
+            epsilon=1.0,  # random actions
+            env=self.train_env,
+            env_params=self.train_env_params,
+        )
         # TODO: Why not reuse the `_step_env` function instead?
         network = self.network
         config = self.config
@@ -688,7 +700,7 @@ class Baseline:
         # Simplification:
         # eps = jnp.full(config["NUM_ENVS"], 1.0)  # random actions
         # new_action = jax.vmap(eps_greedy_exploration)(_rngs, q_vals, eps)
-        action = jax.vmap(env.action_space(env_params).sample)(_rngs)
+        action = env.action_space(env_params).sample(rng_a)
         assert isinstance(action, jax.Array)
 
         new_obs, new_env_state, reward, new_done, info = env.step(
@@ -749,7 +761,8 @@ class Baseline:
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
-                train=False,
+                env=self.train_env,
+                env_params=self.train_env_params,
             ),
             init=(expl_state, _rng),
             xs=jnp.arange(config.NUM_STEPS),
@@ -994,12 +1007,17 @@ class Baseline:
         *,
         train_state: CustomTrainState,
         epsilon: float | jax.Array,
-        train: bool = False,
+        env: VectorizedEnvWrapper | None = None,
+        env_params: EnvParams | None = None,
     ):
-        env = self.train_env
-        env_params = self.train_env_params
+        if env is None:
+            env = self.train_env
+        if env_params is None:
+            env_params = self.train_env_params
+        # env = env or self.train_env
+        # env_params = env_params or self.train_env_params
+
         config = self.config
-        eps_scheduler = self.eps_scheduler
         expl_state, rng = carry
         # hs = expl_state.hs
         last_obs = expl_state.obs
@@ -1026,25 +1044,24 @@ class Baseline:
         # )  # (num_envs, hidden_size), (1, num_envs, num_actions)
         # assert isinstance(q_vals, jax.Array)
         # q_vals = q_vals.squeeze(axis=0)  # (num_envs, num_actions) remove the time dim
-        network_action, network_outputs = self.get_action(
+        network_actions, network_outputs = self.get_action(
             obs=expl_state.obs,
             done=expl_state.done,
             last_action=expl_state.action,
             last_network_output=expl_state.network_output,
             train_state=train_state,
-            train=train,
+            # (TODO: check if/when `train=True` would make sense to use with batch_norm in flax)
+            # always collecting with 'train=False' it seems.
+            train=False,
         )
-
         # a key for sampling random actions and one for picking
-        rng_as, rng_epsilon = jax.random.split(rng_a)
+        rng_act, rng_epsilon = jax.random.split(rng_a)
 
-        random_action = jax.vmap(env.action_space(env_params).sample)(
-            jax.random.split(rng_as, config.NUM_ENVS)
-        )
+        random_actions = env.action_space(env_params).sample(rng_act)
         new_action = jnp.where(
             jax.random.uniform(rng_epsilon, (config.NUM_ENVS,)) < epsilon,
-            random_action,
-            network_action,
+            random_actions,
+            network_actions,
         )
         assert isinstance(new_action, jax.Array)
         new_obs, new_env_state, reward, new_done, info = env.step(
@@ -1132,7 +1149,7 @@ class Baseline:
         )
         return train_state
 
-    def collect_full_transitions(
+    def collect_transitions(
         self,
         rng: chex.PRNGKey,
         runner_state: RunnerState,
@@ -1161,9 +1178,19 @@ class Baseline:
         # with the sharding and vmapping.
         expl_state = runner_state.expl_state
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
+
+        env = self.test_env
+        env_params = self.test_env_params
+
         # expl_state = ExplorationState.init(
         #     env_key=rng, env=env, env_params=env_params, network=self.network, num_envs=num_envs
         # )
+        expl_state = ExplorationState.init(
+            env_key=rng,
+            env=env,
+            env_params=env_params,
+            network=self.network,
+        )
 
         def _step_and_return_env_state(
             expl_state_and_rng: tuple[ExplorationState, chex.PRNGKey],
@@ -1174,7 +1201,8 @@ class Baseline:
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
-                train=False,  # always collecting in 'train' mode for now (TODO: check when `train=True` would make sense to use.)
+                env=env,
+                env_params=env_params,
             )
             return (expl_state, rng), (transition, expl_state.env_state, info)
 
@@ -1188,6 +1216,72 @@ class Baseline:
             length=num_steps,
         )
         return transitions, env_states, infos
+
+    def get_data_for_gif(
+        self,
+        train_state: CustomTrainState,
+        rng: chex.PRNGKey,
+    ) -> tuple[EnvState, jax.Array]:
+        # jax.debug.print("get_test_metrics with rng {}", rng)
+        config = self.config
+        network = self.network
+        test_env = self.test_env
+        env_params = self.train_env_params
+
+        rng, env_key = jax.random.split(rng)
+        # init_obs, env_state = test_env.reset(_rng, env_params)
+        # init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
+        # init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
+        # init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
+
+        step_state = (
+            ExplorationState.init(
+                env_key=env_key,
+                env=test_env,
+                env_params=env_params,
+                network=network,
+            ),
+            # ExplorationState(
+            #     hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state
+            # ),
+            env_key,
+        )
+        # todo: some error in sharding input/output here causes us to have to use check_rep=False
+        # in shard_map of initial_step.
+
+        def _step(expl_state_and_rng, _step_index):
+            (expl_state, rng), info = self._step_env(
+                expl_state_and_rng,
+                _step_index,
+                train_state=train_state,
+                env=self.test_env,
+                env_params=self.test_env_params,
+                num_envs=config.TEST_NUM_ENVS,
+                epsilon=config.EPS_TEST,
+            )
+            return (expl_state, rng), (expl_state.env_state, expl_state.reward, info)
+
+        step_state, infos = jax.lax.scan(
+            lambda expl_state_and_rng, _step_index: self._greedy_env_step(
+                expl_state_and_rng,
+                _step_index,
+                train_state=train_state,
+                env=self.test_env,
+                env_params=self.test_env_params,
+                num_envs=config.TEST_NUM_ENVS,
+                epsilon=config.EPS_TEST,
+            ),
+            init=step_state,
+            xs=jnp.arange(config.TEST_NUM_STEPS),
+            length=config.TEST_NUM_STEPS,
+        )
+        # return mean of done infos
+        # todo: this `returned_episode` will always have a mean of 1 where it is non-zero
+        done_infos = jax.tree.map(
+            lambda x: jnp.mean(x, where=infos["returned_episode"]),
+            infos,
+        )
+        return done_infos
 
 
 def render_episode[NetworkOutputT: NetworkOutput, TEnvParams: EnvParams](

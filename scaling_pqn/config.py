@@ -9,7 +9,6 @@ from typing_extensions import TypeVar
 from xtils.jitpp import Static
 
 from scaling_pqn.baseline import Baseline
-from scaling_pqn.craftax_wrappers import FixUserWarning
 from scaling_pqn.utils import MappingMixin, register_dataclass
 
 # todo: maybe use pydantic?
@@ -60,9 +59,9 @@ class Config[Algo: Baseline](MappingMixin):
     def instantiate_algo(self, **kwargs) -> Algo:
         """Instantiate the algo from the config."""
         algo = self.algo(
-            env=FixUserWarning(self.env),
+            env=self.env,
             env_params=self.env_params or self.env.default_params,
-            test_env=FixUserWarning(self.test_env),
+            test_env=self.test_env,
             test_env_params=self.test_env_params or self.test_env.default_params,
             **kwargs,
         )
