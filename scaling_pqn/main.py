@@ -711,22 +711,9 @@ def log_gif(
     else:
         assert isinstance(env_states, EnvState)
 
-    def make_fig(grid_pos: tuple[int, ...], env_states: EnvState, rewards: jax.Array):
-        # Rearrange to have the 'batch' dimension first.
-        env_states, rewards = jax.tree.map(
-            lambda v: einops.rearrange(v, "t b ... -> b t ..."), (env_states, rewards)
-        )
-        # Get all frames for all envs of images in one shot with jax and vmap
-        frames = jax.vmap(jax.vmap(render_craftax))(env_states)
-        # Create the gif with the frames from only one env for now.
-        # TODO: is it better to log it as a video or as a gif? What's more efficient?
-        return {
-            wandb_log_key + "/video": wandb.Video(frames, fps=10),
-            wandb_log_key: wandb.Image(
-                str(write_gif(grid_pos, frames[0], slice_obj(env_states, 0), rewards[0]))
-            ),
-        }
+    assert False, type(env_states)
 
+    # AttributeError: 'EnvState' object has no attribute 'map'
     def write_gif(
         grid_pos: tuple[int, ...], frames: jax.Array, env_states: EnvState, rewards: jax.Array
     ) -> Path:
@@ -744,6 +731,22 @@ def log_gif(
         plt.close(vis.fig)
         logger.info("Saving gif to %s", gif_path)
         return gif_path
+
+    def make_fig(grid_pos: tuple[int, ...], env_states: EnvState, rewards: jax.Array):
+        # Rearrange to have the 'batch' dimension first.
+        env_states, rewards = jax.tree.map(
+            lambda v: einops.rearrange(v, "t b ... -> b t ..."), (env_states, rewards)
+        )
+        # Get all frames for all envs of images in one shot with jax and vmap
+        frames = jax.vmap(jax.vmap(render_craftax))(env_states)
+        # Create the gif with the frames from only one env for now.
+        # TODO: is it better to log it as a video or as a gif? What's more efficient?
+        return {
+            wandb_log_key + "/video": wandb.Video(frames, fps=10),
+            wandb_log_key: wandb.Image(
+                str(write_gif(grid_pos, frames[0], slice_obj(env_states, 0), rewards[0]))
+            ),
+        }
 
     map_fn_and_log_to_wandb(
         wandb_run,
