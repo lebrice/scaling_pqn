@@ -1134,13 +1134,28 @@ class Baseline:
 
     def collect_full_transitions(
         self,
-        train_state: CustomTrainState,
-        env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
-        env_params: EnvParams,
-        epsilon: float,
         rng: chex.PRNGKey,
-        num_steps: int,
+        train_state: CustomTrainState,
+        # env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
+        # env_params: EnvParams,
+        epsilon: float,
     ):
+        # TODO: Use fewer environments for just creating the gif, assuming the network can still be used
+        # TODO: Check if the batch_norm layers are okay with a batch_size of one.
+        num_envs = 1
+        env, env_params, _, _ = self.wrap_envs(
+            env=self.env,
+            env_params=self.env_params,
+            base_test_env=self.base_test_env,
+            base_test_env_params=self.base_test_env_params,
+            # TODO: Should we also turn off the optimistic reset for the gif?
+            config=dataclasses.replace(self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs),
+        )
+        # env = self.train_env
+        # env_params = self.train_env_params
+
+        # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
+        num_steps = self.config.NUM_STEPS
         # Assuming that the environment is wrapped with some vectorization wrapper.
         num_envs: int | None = getattr(env, "num_envs", None)
         assert num_envs and num_envs >= 1, "Assuming that `env.num_envs` is not None for now."

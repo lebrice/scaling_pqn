@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Concatenate
 
+import chex
 import hydra
 import hydra_zen
 import jax
@@ -39,6 +40,7 @@ from scaling_pqn.baseline import (
     Metrics,
     Results,
     RunnerState,
+    Transition,
 )
 from scaling_pqn.config import Config
 from scaling_pqn.craftax_wrappers import LogEnvState
@@ -177,6 +179,7 @@ def single_run(
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
     update_step = algo.update_step
+    collect_transitions = algo.collect_full_transitions
 
     if config.jit:
         initial_state = jax.jit(initial_state)
@@ -194,6 +197,7 @@ def single_run(
     # todo: Add checkpointing and resuming from a checkpoint.
     results = main_loop(
         algo=algo,
+        collect_transitions=collect_transitions,
         config=config,
         initial_state=initial_state,
         get_test_metrics=get_test_metrics,
@@ -216,16 +220,19 @@ def multiple_runs_vmap(
     update_step = algo.update_step
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
+    collect_transitions = algo.collect_full_transitions
 
     # Vmap to run multiple seeds in parallel.
     update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
+    collect_transitions = jax.vmap(algo.collect_full_transitions, in_axes=(None, 0, None))
 
     if config.jit:
         update_step = jax.jit(update_step)
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
+        collect_transitions = jax.jit(algo.collect_full_transitions)
 
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
@@ -239,6 +246,7 @@ def multiple_runs_vmap(
 
     stacked_results = main_loop(
         algo=algo,
+        collect_transitions=collect_transitions,
         config=config,
         initial_state=initial_state,
         get_test_metrics=get_test_metrics,
@@ -271,16 +279,19 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     update_step = algo.update_step
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
+    collect_transitions = algo.collect_full_transitions
 
     # Vmap to run multiple seeds in parallel on each device
     update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
+    collect_transitions = jax.vmap(algo.collect_full_transitions, in_axes=(None, 0, None))
 
     # Pmap to run on multiple devices
     update_step = jax.pmap(update_step, in_axes=(0, None))
     initial_state = jax.pmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.pmap(get_test_metrics, in_axes=(0, None))
+    collect_transitions = jax.pmap(algo.collect_full_transitions, in_axes=(None, 0, None))
 
     if not config.jit:
         logger.warning(f"Ignoring {config.jit=} because jax.pmap already jits the functions.")
@@ -301,6 +312,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     test_rng = jax.random.key(test_seed)
     stacked_results = main_loop(
         algo=algo,
+        collect_transitions=collect_transitions,
         config=config,
         initial_state=initial_state,
         get_test_metrics=get_test_metrics,
@@ -403,10 +415,33 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         # only because we pmean the grads and batch_stats in learn_phase
         return runner_state, train_metrics
 
+    def collect_transitions(
+        rng: chex.PRNGKey, train_state: CustomTrainState, epsilon: float
+    ) -> tuple[Transition, EnvState, dict[str, jax.Array]]:
+        rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.size))
+
+        transitions, env_stats, infos = shard_map(
+            algo.collect_full_transitions,
+            mesh=mesh,
+            in_specs=(
+                PartitionSpec("batch"),  # Different rng across devices.
+                PartitionSpec(),  # same train state across devices (?)
+                PartitionSpec(),  # Same epsilon across devices.
+            ),
+            # TODO: We want to get the same output on all devices, do we need to concat them or move them somehow? Or is that done automatically?
+            out_specs=(
+                PartitionSpec(),  # different transitions across devices. Need to be concatenated after?
+                PartitionSpec(),  # different env states across devices. Need to be concatenated after?
+                PartitionSpec(),  # different infos across devices. Need to be concatenated after?
+            ),
+        )(rngs, train_state, epsilon)
+        return transitions, env_stats, infos
+
     if config.jit:
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
         update_step = jax.jit(update_step)
+        collect_transitions = jax.jit(collect_transitions)
 
     seed = config.SEED
     test_seed = seed + 123
@@ -435,6 +470,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             initial_state=initial_state,
             get_test_metrics=get_test_metrics,
             update_step=update_step,
+            collect_transitions=collect_transitions,
             wandb_run=wandb_run,
             rng=rng,
             test_rng=test_rng,
@@ -497,6 +533,14 @@ def main_loop(
     update_step: Callable[
         [RunnerState, jax.Array], tuple[RunnerState, dict[str, jax.Array] | Metrics]
     ],
+    collect_transitions: Callable[
+        [
+            chex.PRNGKey,
+            CustomTrainState,
+            float,
+        ],
+        tuple[Transition, EnvState, dict[str, jax.Array]],
+    ],
     wandb_run: Run | WandbRuns,
     rng: jax.Array,
     test_rng: jax.Array,
@@ -537,8 +581,14 @@ def main_loop(
         jax.device_get(add_prefix("test/", test_metrics)),
         step=current_timestep,
     )
-    if config.NUM_SEEDS == 1:
-        log_gif(algo, wandb_run, runner_state, current_timestep, get_log_dir=get_log_dir)
+    log_gif(
+        algo,
+        collect_transitions,
+        wandb_run,
+        runner_state,
+        current_timestep,
+        get_log_dir=get_log_dir,
+    )
 
     train_metrics = None
 
@@ -602,8 +652,14 @@ def main_loop(
                 jax.device_get(add_prefix("test/", test_metrics)),
                 step=current_timestep,
             )
-    if config.NUM_SEEDS == 1:
-        log_gif(algo, wandb_run, runner_state, current_timestep, get_log_dir=get_log_dir)
+    log_gif(
+        algo,
+        collect_transitions,
+        wandb_run,
+        runner_state,
+        current_timestep,
+        get_log_dir=get_log_dir,
+    )
     assert train_metrics is not None
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
@@ -621,15 +677,21 @@ def main_loop(
 
 def log_gif(
     algo: Baseline,
+    collect_transitions: Callable[
+        [
+            chex.PRNGKey,
+            CustomTrainState,
+            float,
+        ],
+        tuple[Transition, EnvState, dict[str, jax.Array]],
+    ],
     wandb_run: WandbRuns,
     runner_state: RunnerState,
     current_timestep: int,
     get_log_dir: Callable[[tuple[int, ...]], Path],
     wandb_log_key: str = "train/gif",
 ):
-    env = algo.train_env
-    env_params = algo.train_env_params
-    num_steps = algo.config.NUM_STEPS  # note: Could actually be different here if we wanted to.
+    num_steps = algo.config.NUM_STEPS  # note: Could also be different here if we wanted to.
     assert isinstance(runner_state.train_state.timesteps, jax.Array)
     # TODO: IF we're in a 1d or 2d grid of seeds or something, then we need to vmap / shard_map
     # `algo.collect_full_transitions` accordingly.
@@ -639,16 +701,14 @@ def log_gif(
     if isinstance(wandb_run, Sequence):
         ...
 
-    transitions, env_states, _infos = jax.jit(
-        algo.collect_full_transitions, static_argnames=["env", "num_steps"]
-    )(
-        train_state=runner_state.train_state,
-        env=env,
-        env_params=env_params,
-        epsilon=0.0,
-        rng=runner_state.rng,
-        num_steps=num_steps,
-        train=False,
+    transitions, env_states, _infos = collect_transitions(
+        runner_state.rng,  # rng=
+        runner_state.train_state,  # train_state=
+        0.0,  # epsilon=
+        # env,  # env=
+        # env_params,  # env_params=
+        # num_steps,  # num_steps=
+        # False,  # train=
     )
     # env_states: [num_steps, num_envs, ...]
     if isinstance(env_states, LogEnvState):
