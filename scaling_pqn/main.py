@@ -231,7 +231,7 @@ def run_multiple_seeds_vmap(
     update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    collect_transitions = jax.vmap(algo.collect_full_transitions, in_axes=(None, 0, None))
+    # collect_transitions = jax.vmap(algo.collect_full_transitions, in_axes=(None, 0, None))
 
     if config.jit:
         update_step = jax.jit(update_step)
