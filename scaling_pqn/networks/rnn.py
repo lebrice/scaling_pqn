@@ -17,7 +17,7 @@ from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment
 
 from scaling_pqn.craftax_wrappers import (
-    VectorizedEnvWrapper,
+    BatchEnvWrapper,
 )
 from scaling_pqn.networks.layers import BatchRenorm
 from scaling_pqn.utils import register_dataclass
@@ -182,7 +182,7 @@ class RNNQNetwork(nn.Module):
     def initialize_carry_2(
         self,
         rng: chex.PRNGKey,
-        env: VectorizedEnvWrapper,
+        env: BatchEnvWrapper,
         env_params: EnvParams,
     ):
         """Initialize the "carry" (dataclass) used when stepping through the env with scan."""

@@ -139,35 +139,6 @@ def _unwrap_with_attr(obj_wrapper: Any, attribute: str) -> Any:
     return obj_wrapper
 
 
-class VectorizedEnvWrapper(Wrapper[TEnvState, TEnvParams, EnvType]):
-    def __init__(
-        self,
-        env: EnvType,
-        num_envs: int,
-    ):
-        super().__init__(env)
-
-        self.num_envs = num_envs
-        # idea: Could we vmap and replace a method on `self` instead of creating a new attribute?
-        # self.reset_env = jax.vmap(self.reset_env, in_axes=(0, None))
-        # self.step_env = jax.vmap(self.step_env, in_axes=(0, 0, 0, None))
-
-        self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
-        self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
-
-    def observation_space(
-        self, params: EnvParams | None = None
-    ) -> gymnax.environments.spaces.Space:
-        space = super().observation_space(params)
-        space = _batch_space(space, self.num_envs)
-        return space
-
-    def action_space(self, params: EnvParams | None = None) -> gymnax.environments.spaces.Space:
-        space = super().action_space(params)
-        space = _batch_space(space, self.num_envs)
-        return space
-
-
 @functools.singledispatch
 def _batch_space[SpaceType: gymnax.environments.spaces.Space](
     space: SpaceType, num_envs: int
@@ -203,17 +174,35 @@ def _(space: gymnax.environments.spaces.Tuple, num_envs: int):
     return type(space)([_batch_space(space_i, num_envs) for space_i in space.spaces])
 
 
-class BatchEnvWrapper(VectorizedEnvWrapper):
+class BatchEnvWrapper(Wrapper[TEnvState, TEnvParams, EnvType]):
     """Batches reset and step functions."""
 
     def __init__(
         self,
-        env: CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset | LogWrapper,
+        env: EnvType,
         num_envs: int,
     ):
-        super().__init__(env, num_envs=num_envs)
+        super().__init__(env)
+
+        self.num_envs = num_envs
+        # idea: Could we vmap and replace a method on `self` instead of creating a new attribute?
+        # self.reset_env = jax.vmap(self.reset_env, in_axes=(0, None))
+        # self.step_env = jax.vmap(self.step_env, in_axes=(0, 0, 0, None))
+
         self.reset_fn = jax.vmap(self.env.reset, in_axes=(0, None))
         self.step_fn = jax.vmap(self.env.step, in_axes=(0, 0, 0, None))
+
+    def observation_space(
+        self, params: EnvParams | None = None
+    ) -> gymnax.environments.spaces.Space:
+        space = super().observation_space(params)
+        space = _batch_space(space, self.num_envs)
+        return space
+
+    def action_space(self, params: EnvParams | None = None) -> gymnax.environments.spaces.Space:
+        space = super().action_space(params)
+        space = _batch_space(space, self.num_envs)
+        return space
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, rng, params=None):
@@ -275,7 +264,7 @@ class AutoResetEnvWrapper(Wrapper):
         return obs, state, reward, done, info
 
 
-class OptimisticResetVecEnvWrapper(VectorizedEnvWrapper):
+class OptimisticResetVecEnvWrapper(BatchEnvWrapper[TEnvState, TEnvParams]):
     """Provides efficient 'optimistic' resets.
 
     The wrapper also necessarily handles the batching of environment steps and resetting.

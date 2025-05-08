@@ -37,7 +37,6 @@ from scaling_pqn.craftax_wrappers import (
     LogEnvState,
     LogWrapper,
     OptimisticResetVecEnvWrapper,
-    VectorizedEnvWrapper,
 )
 from scaling_pqn.networks.network import NetworkOutput
 from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
@@ -116,7 +115,7 @@ class ExplorationState:
     def init(
         cls,
         env_key: chex.PRNGKey,
-        env: Static[VectorizedEnvWrapper],
+        env: Static[BatchEnvWrapper],
         env_params: Static[EnvParams],
         network: Static[RNNQNetwork],
         # num_envs: Static[int],
@@ -253,9 +252,9 @@ class Baseline:
     base_test_env_params: EnvParams
 
     # Wrapped environments:
-    train_env: Static[VectorizedEnvWrapper]
+    train_env: Static[BatchEnvWrapper]
     train_env_params: EnvParams
-    test_env: Static[VectorizedEnvWrapper]
+    test_env: Static[BatchEnvWrapper]
     test_env_params: EnvParams
 
     config: AlgoConfig
@@ -383,17 +382,40 @@ class Baseline:
                 num_envs=config.NUM_ENVS,
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS),
             )
+            # TODO: How could we POSSIBLY want this optimistic reset during evaluation? Doesn't it make no sense?
             test_env = OptimisticResetVecEnvWrapper(
                 test_env,
                 num_envs=config.TEST_NUM_ENVS,
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
             )
+            # FIXME: We definitely should be using full-length episodes for evaluation:
+            # test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
         else:
             # NOTE: If we didn't change the `auto_reset` argument to `make_craftax_env_from_name`, we would have to use this:
             # env = AutoResetEnvWrapper(env)
             train_env = BatchEnvWrapper(train_env, num_envs=config.NUM_ENVS)
             test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
         return train_env, train_env_params, test_env, test_env_params
+
+    @classmethod
+    def wrap_env(
+        cls,
+        env: Environment[EnvState, TEnvParams],
+        env_params: TEnvParams,
+        train: bool,
+        config: AlgoConfig,
+    ) -> tuple[BatchEnvWrapper, EnvParams]:
+        env = LogWrapper(env)
+        num_envs = config.NUM_ENVS if train else config.TEST_NUM_ENVS
+        if config.USE_OPTIMISTIC_RESETS:
+            env = OptimisticResetVecEnvWrapper(
+                env,
+                num_envs=num_envs,
+                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, num_envs),
+            )
+        else:
+            env = BatchEnvWrapper(env, num_envs=num_envs)
+        return env, env_params
 
     @classmethod
     def make_network(
@@ -545,6 +567,8 @@ class Baseline:
         train_state: CustomTrainState,
         rng: chex.PRNGKey,
     ):
+        # IDEA: Could maybe reuse the `collect_transitions` function, dropping some output arguments that aren't used?
+        # - Would the jax.jit compiler be smart enough not to compute intermediate values things that aren't used?
         # jax.debug.print("get_test_metrics with rng {}", rng)
         config = self.config
         network = self.network
@@ -552,36 +576,41 @@ class Baseline:
         env_params = self.train_env_params
 
         rng, env_key = jax.random.split(rng)
+
+        # TODO: Replace with common `collect_transitions` function.
+        # transitions, states, infos = self.collect_transitions(
+        #     train_state,
+        #     rng,
+        #     # env=self.base_test_env,
+        #     # env_params=self.base_test_env_params,
+        #     # num_envs=config.TEST_NUM_ENVS,
+        #     # num_steps=config.TEST_NUM_STEPS,
+        # )
+
         # init_obs, env_state = test_env.reset(_rng, env_params)
         # init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
         # init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
         # init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
 
-        step_state = (
-            ExplorationState.init(
-                env_key=env_key,
-                env=test_env,
-                env_params=env_params,
-                network=network,
-            ),
-            # ExplorationState(
-            #     hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state
-            # ),
-            env_key,
+        expl_state = ExplorationState.init(
+            env_key=env_key,
+            env=test_env,
+            env_params=env_params,
+            network=network,
         )
+        rng = env_key
         # todo: some error in sharding input/output here causes us to have to use check_rep=False
         # in shard_map of initial_step.
-        step_state, infos = jax.lax.scan(
-            lambda expl_state_and_rng, _step_index: self._greedy_env_step(
+        (_expl_state, _rng), (_transitions, infos) = jax.lax.scan(
+            lambda expl_state_and_rng, _step_index: self._step_env(
                 expl_state_and_rng,
                 _step_index,
                 train_state=train_state,
                 env=self.test_env,
                 env_params=self.test_env_params,
-                num_envs=config.TEST_NUM_ENVS,
                 epsilon=config.EPS_TEST,
             ),
-            init=step_state,
+            init=(expl_state, rng),
             xs=jnp.arange(config.TEST_NUM_STEPS),
             length=config.TEST_NUM_STEPS,
         )
@@ -600,7 +629,7 @@ class Baseline:
         _unused_step_index: jax.Array,
         *,
         train_state: CustomTrainState,
-        env: VectorizedEnvWrapper[EnvState, TEnvParams],
+        env: BatchEnvWrapper[EnvState, TEnvParams],
         env_params: TEnvParams,
         num_envs: int,
         epsilon: float,
@@ -1007,7 +1036,7 @@ class Baseline:
         *,
         train_state: CustomTrainState,
         epsilon: float | jax.Array,
-        env: VectorizedEnvWrapper | None = None,
+        env: BatchEnvWrapper | None = None,
         env_params: EnvParams | None = None,
     ):
         if env is None:
@@ -1123,12 +1152,15 @@ class Baseline:
         obs = observation_space.sample(rng)
         done = jnp.zeros_like(obs, shape=(), dtype=bool)
         # done = jnp.zeros((), dtype=bool)
-        last_action = env.action_space(env_params).sample(rng)
+        action_space = env.action_space(env_params)
+        # Avoids a UserWarning because the space uses jnp.int_ (int64).
+        if isinstance(action_space, gymnax.environments.spaces.Discrete):
+            action_space.dtype = jnp.int32
+        last_action = action_space.sample(rng)
         # (time_step, batch_size, obs_size)
         (obs, done, last_action) = jax.tree.map(
             lambda v: jnp.expand_dims(v, axis=[0, 1]), (obs, done, last_action)
         )
-
         # init_x = (
         #     jnp.zeros(
         #         (1, 1, *env.observation_space(env_params).shape)
@@ -1154,51 +1186,53 @@ class Baseline:
 
     def collect_transitions(
         self,
-        runner_state: RunnerState,
+        train_state: CustomTrainState,
         rng: chex.PRNGKey,
-        # train_state: CustomTrainState,
-        # rng: chex.PRNGKey,
+        # IDEA: Make these into arguments and reuse this function in other places than just gif creation.
         # env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
         # env_params: EnvParams,
+        # num_envs: int,
+        # epsilon: float = 0.0,
     ):
         """Collect transitions, including the full env state at each step, for rendering."""
-        epsilon: float = 0.0  # take the actions coming from the network
         # TODO: Use fewer environments for just creating the gif, assuming the network can still be used
         # and if we use just one env, make sure that batch_norm layers in the network are okay with that.
         # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
-        # num_envs = 1
-        num_steps = self.config.NUM_STEPS
-        test_env = self.test_env
-        env_params = self.test_env_params
+        epsilon: float = 0.0  # take the actions coming from the network
+        num_envs = 4  # Could be nice to change this to make a grid of runs.
+        num_steps = self.config.TEST_NUM_STEPS
+        env = self.base_test_env
+        env_params = self.base_test_env_params
 
-        # fewer_envs_config = dataclasses.replace(
-        #     self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs
-        # )
-        # env, env_params, _, _ = self.wrap_envs(
-        #     env=self.env,
-        #     env_params=self.env_params,
-        #     base_test_env=self.base_test_env,
-        #     base_test_env_params=self.base_test_env_params,
-        #     # TODO: Should we also turn off the optimistic reset for the gif?
-        #     config=fewer_envs_config,
-        # )
-        # algo = dataclasses.replace(self, env=env, env_params=env_params, config=fewer_envs_config)
+        fewer_envs_config = dataclasses.replace(
+            self.config,
+            NUM_ENVS=num_envs,
+        )
+        env, env_params, _, _ = self.wrap_envs(
+            env=env,
+            env_params=env_params,
+            base_test_env=self.base_test_env,
+            base_test_env_params=self.base_test_env_params,
+            # TODO: Should we also turn off the optimistic reset for the gif?
+            config=fewer_envs_config,
+        )
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
         # Assuming that the environment is wrapped with some vectorization wrapper.
-        train_state = runner_state.train_state
-        # NOTE: Starting from the existing exploration state, otherwise it gets a bit tricky
-        # with the sharding and vmapping.
+        train_state = train_state
+
+        # IDEA: Could also start from some existing exploration state (or a slice of it)
+        # if we wanted to reuse this function elsewhere?
         # expl_state = runner_state.expl_state
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
 
         expl_state = ExplorationState.init(
             env_key=rng,
-            env=test_env,
+            env=env,
             env_params=env_params,
             network=self.network,
         )
 
-        def _step_and_return_env_state(
+        def _step_env_and_keep_env_state(
             expl_state_and_rng: tuple[ExplorationState, chex.PRNGKey],
             _unused_step_index: jax.Array,
         ):
@@ -1207,14 +1241,14 @@ class Baseline:
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
-                env=test_env,
+                env=env,
                 env_params=env_params,
             )
             # Add the environment state as an output.
             return (expl_state, rng), (transition, info, expl_state.env_state)
 
         (_expl_state, _rng), (transitions, infos, env_states) = jax.lax.scan(
-            lambda expl_state_and_rng, _unused_step_index: _step_and_return_env_state(
+            lambda expl_state_and_rng, _unused_step_index: _step_env_and_keep_env_state(
                 expl_state_and_rng,
                 _unused_step_index,
             ),
@@ -1223,72 +1257,6 @@ class Baseline:
             length=num_steps,
         )
         return transitions, env_states, infos
-
-    def get_data_for_gif(
-        self,
-        train_state: CustomTrainState,
-        rng: chex.PRNGKey,
-    ) -> tuple[EnvState, jax.Array]:
-        # jax.debug.print("get_test_metrics with rng {}", rng)
-        config = self.config
-        network = self.network
-        test_env = self.test_env
-        env_params = self.train_env_params
-
-        rng, env_key = jax.random.split(rng)
-        # init_obs, env_state = test_env.reset(_rng, env_params)
-        # init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
-        # init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
-        # init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
-
-        step_state = (
-            ExplorationState.init(
-                env_key=env_key,
-                env=test_env,
-                env_params=env_params,
-                network=network,
-            ),
-            # ExplorationState(
-            #     hs=init_hs, obs=init_obs, done=init_done, action=init_action, env_state=env_state
-            # ),
-            env_key,
-        )
-        # todo: some error in sharding input/output here causes us to have to use check_rep=False
-        # in shard_map of initial_step.
-
-        def _step(expl_state_and_rng, _step_index):
-            (expl_state, rng), info = self._step_env(
-                expl_state_and_rng,
-                _step_index,
-                train_state=train_state,
-                env=self.test_env,
-                env_params=self.test_env_params,
-                num_envs=config.TEST_NUM_ENVS,
-                epsilon=config.EPS_TEST,
-            )
-            return (expl_state, rng), (expl_state.env_state, expl_state.reward, info)
-
-        step_state, infos = jax.lax.scan(
-            lambda expl_state_and_rng, _step_index: self._greedy_env_step(
-                expl_state_and_rng,
-                _step_index,
-                train_state=train_state,
-                env=self.test_env,
-                env_params=self.test_env_params,
-                num_envs=config.TEST_NUM_ENVS,
-                epsilon=config.EPS_TEST,
-            ),
-            init=step_state,
-            xs=jnp.arange(config.TEST_NUM_STEPS),
-            length=config.TEST_NUM_STEPS,
-        )
-        # return mean of done infos
-        # todo: this `returned_episode` will always have a mean of 1 where it is non-zero
-        done_infos = jax.tree.map(
-            lambda x: jnp.mean(x, where=infos["returned_episode"]),
-            infos,
-        )
-        return done_infos
 
 
 def render_episode[NetworkOutputT: NetworkOutput, TEnvParams: EnvParams](

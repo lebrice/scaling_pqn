@@ -1,3 +1,4 @@
+import functools
 import operator
 from collections.abc import Callable
 
@@ -79,7 +80,7 @@ def update_step(
 SLURM_ENV = SlurmDistributedEnv.current()
 
 
-def main():
+def distributed_debug():
     if SLURM_ENV:
         jax.distributed.initialize()
     base_seed = 42
@@ -203,6 +204,51 @@ def main():
 
     if SLURM_ENV:
         jax.distributed.shutdown()
+
+
+@jax.jit
+def some_fn_with_large_intermediates(x, rng):
+    return x, x + jax.random.normal(rng, (10000, 10000))
+
+
+@functools.partial(jax.jit, static_argnames=["return_intermediates"])
+def some_outer_fn(x: jax.Array, return_intermediates: bool):
+    rng = jax.random.PRNGKey(0)
+    x, intermediates = some_fn_with_large_intermediates(x, rng)
+    if return_intermediates:
+        return x, intermediates
+    else:
+        return x
+
+
+def main():
+    x = jnp.asarray([1.0])
+    fn_with_intermediates = some_outer_fn.lower(x, return_intermediates=True).compile()
+    fn_without_intermediates = some_outer_fn.lower(x, return_intermediates=False).compile()
+    from jaxlib.xla_extension import CompiledMemoryStats
+
+    def _show(v: CompiledMemoryStats):
+        attrs = [
+            "generated_code_size_in_bytes",
+            "argument_size_in_bytes",
+            "output_size_in_bytes",
+            "alias_size_in_bytes",
+            "temp_size_in_bytes",
+            "host_generated_code_size_in_bytes",
+            "host_argument_size_in_bytes",
+            "host_output_size_in_bytes",
+            "host_alias_size_in_bytes",
+            "host_temp_size_in_bytes",
+            "serialized_hlo_proto",
+        ]
+        return {attr: getattr(v, attr) for attr in attrs}
+
+    print("With intermediates:")
+    print(f"- {_show(fn_with_intermediates.memory_analysis())}")
+    print(f"- {fn_with_intermediates.cost_analysis()=}")
+    print("Without intermediates:")
+    print(f"- {_show(fn_without_intermediates.memory_analysis())}")
+    print(f"- {fn_without_intermediates.cost_analysis()=}")
 
 
 if __name__ == "__main__":
