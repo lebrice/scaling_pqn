@@ -1135,33 +1135,35 @@ class Baseline:
     def collect_full_transitions(
         self,
         rng: chex.PRNGKey,
-        train_state: CustomTrainState,
+        runner_state: RunnerState,
         # env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
         # env_params: EnvParams,
         epsilon: float,
     ):
         # TODO: Use fewer environments for just creating the gif, assuming the network can still be used
         # TODO: Check if the batch_norm layers are okay with a batch_size of one.
-        num_envs = 1
-        env, env_params, _, _ = self.wrap_envs(
-            env=self.env,
-            env_params=self.env_params,
-            base_test_env=self.base_test_env,
-            base_test_env_params=self.base_test_env_params,
-            # TODO: Should we also turn off the optimistic reset for the gif?
-            config=dataclasses.replace(self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs),
-        )
-        # env = self.train_env
-        # env_params = self.train_env_params
-
+        num_envs = self.config.NUM_ENVS
+        # env, env_params, _, _ = self.wrap_envs(
+        #     env=self.env,
+        #     env_params=self.env_params,
+        #     base_test_env=self.base_test_env,
+        #     base_test_env_params=self.base_test_env_params,
+        #     # TODO: Should we also turn off the optimistic reset for the gif?
+        #     config=dataclasses.replace(self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs),
+        # )
+        # algo = dataclasses.replace(self, env=env, env_params=env_params)
+        # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
         # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
-        num_steps = self.config.NUM_STEPS
         # Assuming that the environment is wrapped with some vectorization wrapper.
-        num_envs: int | None = getattr(env, "num_envs", None)
-        assert num_envs and num_envs >= 1, "Assuming that `env.num_envs` is not None for now."
-        expl_state = ExplorationState.init(
-            env_key=rng, env=env, env_params=env_params, network=self.network, num_envs=num_envs
-        )
+        num_steps = self.config.NUM_STEPS
+        train_state = runner_state.train_state
+        # NOTE: Starting from the existing exploration state, otherwise it gets a bit tricky
+        # with the sharding and vmapping.
+        expl_state = runner_state.expl_state
+        # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
+        # expl_state = ExplorationState.init(
+        #     env_key=rng, env=env, env_params=env_params, network=self.network, num_envs=num_envs
+        # )
 
         def _step_and_return_env_state(
             expl_state_and_rng: tuple[ExplorationState, chex.PRNGKey],

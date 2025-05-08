@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 import craftax
@@ -5,14 +6,32 @@ import craftax.craftax
 import craftax.craftax.envs
 import craftax.craftax.envs.craftax_symbolic_env
 import craftax.environment_base
+import jax
 import matplotlib.axes
 import matplotlib.image
+import numpy as np
+from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment, TEnvParams, TEnvState
 from gymnax.visualize.vis_gym import render_env
 from gymnax.visualize.visualizer import Visualizer as GymnaxVisualizer
 
+from scaling_pqn.craftax_wrappers import Wrapper
 
-class Visualizer(GymnaxVisualizer):
+
+class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
+    def __init__(
+        self,
+        env_arg: Environment[TEnvState, TEnvParams],
+        env_params_arg: TEnvParams,
+        state_seq_arg: Sequence[TEnvState],
+        reward_seq_arg: jax.Array | Sequence[float | jax.Array] | None = None,
+    ):
+        super().__init__(env_arg, env_params_arg, state_seq_arg, reward_seq_arg)
+        self.env = env_arg
+        self.env_params = env_params_arg
+        self.state_seq = state_seq_arg
+        self.reward_seq = reward_seq_arg
+
     def init(self):
         if self.env.name in [
             "Acrobot-v1",
@@ -34,7 +53,7 @@ class Visualizer(GymnaxVisualizer):
             return super().init()
 
         # Craftax env or other weird env: Call the generic function.
-        init(
+        self.im = init(
             self.ax,
             self.env,
             self.state_seq[0],
@@ -66,7 +85,7 @@ class Visualizer(GymnaxVisualizer):
         ]:
             return super().update(frame)
         # Craftax env or other env: Call the generic function.
-        update(
+        self.im = update(
             self.im,
             self.env,
             self.state_seq[frame],
@@ -105,14 +124,24 @@ def update(
 
 
 @render_env.register  # type: ignore
+def render_wrapper(env: Wrapper, state: EnvState, params: EnvParams):
+    unwrapped_state = getattr(state, "env_state", state)
+    unwrapped_params = getattr(params, "env_params", params)
+    return render_env(env.env, unwrapped_state, unwrapped_params)
+
+
+@render_env.register  # type: ignore
 def render_craftax(
-    env: craftax.craftax.envs.craftax_symbolic_env.CraftaxSymbolicEnv,
+    env: craftax.craftax.envs.craftax_symbolic_env.CraftaxSymbolicEnv
+    | craftax.craftax.envs.craftax_symbolic_env.CraftaxSymbolicEnvNoAutoReset,
     state: craftax.craftax.envs.craftax_symbolic_env.EnvState,
     params: craftax.craftax.envs.craftax_symbolic_env.EnvParams,
-) -> matplotlib.image.AxesImage:
+) -> jax.Array | np.ndarray:
     """Render Craftax environment."""
     # from craftax.craftax_classic.renderer import render_craftax_pixels, render_craftax_symbolic  # noqa
-    from craftax.craftax.renderer import render_craftax_pixels, render_craftax_symbolic  # noqa
+    from craftax.craftax.constants import BLOCK_PIXEL_SIZE_HUMAN
+    from craftax.craftax.renderer import render_craftax_pixels
 
-    rgb_array = render_craftax_pixels(state)
+    rgb_array = render_craftax_pixels(state, BLOCK_PIXEL_SIZE_HUMAN)
+    assert isinstance(rgb_array, jax.Array)
     return rgb_array

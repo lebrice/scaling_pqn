@@ -163,6 +163,9 @@ def run(config_dict: dict) -> list[Results]:
 
     # Multiple seeds to run.
     if config.data_parallel_devices == 1:
+        if jax.device_count() == 1:
+            return run_multiple_seeds_vmap(algo, config, config_dict=config_dict)
+
         # Each run fits within one device.
         return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
 
@@ -175,6 +178,7 @@ def single_run(
     config: Config,
     config_dict: dict,
 ):
+    logger.info("Single run (one seed, one gpu).")
     # Base case: Simple, single-seed, single-device run:
     initial_state = algo.initial_state
     get_test_metrics = algo.get_test_metrics
@@ -185,6 +189,7 @@ def single_run(
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
         update_step = jax.jit(update_step)
+        collect_transitions = jax.jit(algo.collect_full_transitions)
 
     test_seed = config.SEED + 123
     rng = jax.random.key(config.SEED)
@@ -209,7 +214,7 @@ def single_run(
     return results
 
 
-def multiple_runs_vmap(
+def run_multiple_seeds_vmap(
     algo: Baseline, config: Config, config_dict: dict[str, Any]
 ) -> list[Results]:
     """Use jax.vmap to run multiple training runs in parallel, each with a different random seed.
@@ -536,7 +541,7 @@ def main_loop(
     collect_transitions: Callable[
         [
             chex.PRNGKey,
-            CustomTrainState,
+            RunnerState,
             float,
         ],
         tuple[Transition, EnvState, dict[str, jax.Array]],
@@ -680,7 +685,7 @@ def log_gif(
     collect_transitions: Callable[
         [
             chex.PRNGKey,
-            CustomTrainState,
+            RunnerState,
             float,
         ],
         tuple[Transition, EnvState, dict[str, jax.Array]],
@@ -693,17 +698,10 @@ def log_gif(
 ):
     num_steps = algo.config.NUM_STEPS  # note: Could also be different here if we wanted to.
     assert isinstance(runner_state.train_state.timesteps, jax.Array)
-    # TODO: IF we're in a 1d or 2d grid of seeds or something, then we need to vmap / shard_map
-    # `algo.collect_full_transitions` accordingly.
-    # shape = runner_state.train_state.timesteps.shape
-    # collect_transitions_fn = algo.collect_full_transitions
-
-    if isinstance(wandb_run, Sequence):
-        ...
 
     transitions, env_states, _infos = collect_transitions(
-        runner_state.rng,  # rng=
-        runner_state.train_state,  # train_state=
+        jax.random.key(123),  # FIXME # rng=
+        runner_state,  # train_state=
         0.0,  # epsilon=
         # env,  # env=
         # env_params,  # env_params=
@@ -716,9 +714,7 @@ def log_gif(
     else:
         assert isinstance(env_states, EnvState)
 
-    def make_fig(
-        grid_pos: tuple[int, ...], wandb_run: Run, env_states: EnvState, rewards: jax.Array
-    ):
+    def make_fig(grid_pos: tuple[int, ...], env_states: EnvState, rewards: jax.Array):
         # IDEA: Make a NxN grid of gifs maybe? Or perhaps that's too heavy?
         env_index = 0
         env_states_sequence: list[EnvState] = [
@@ -740,7 +736,7 @@ def log_gif(
         # ]
         # video = wandb.Video(images, )
         vis = Visualizer(
-            algo.env,
+            algo.env,  # need to use the unwrapped, base env for this since it uses singledispatch.
             algo.env_params,
             state_seq_arg=env_states_sequence,
             reward_seq_arg=rewards_sequence,
@@ -754,15 +750,14 @@ def log_gif(
         with contextlib.redirect_stderr(None):
             vis.animate(save_fname=str(gif_path))
         plt.close(vis.fig)
-        assert not isinstance(wandb_run, Sequence)
         return {wandb_log_key: wandb.Image(str(gif_path))}
 
     map_fn_and_log_to_wandb(
         wandb_run,
+        current_timestep,
         make_fig,
-        env_states,
-        transitions.rewards,
-        step=current_timestep,
+        env_states=env_states,
+        rewards=transitions.reward,
     )
 
 

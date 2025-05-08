@@ -33,6 +33,20 @@ class Wrapper(Environment[TEnvState, TEnvParams]):
     def __init__(self, env: Environment):
         self.env = env
 
+    @property
+    def name(self) -> str:
+        """Environment name."""
+        return self.env.name
+
+    @property
+    def default_params(self) -> EnvParams:
+        return self.env.default_params
+
+    @property
+    def num_actions(self) -> int:
+        """Number of actions possible in environment."""
+        raise NotImplementedError
+
     def action_space(self, params: EnvParams | None = None):
         # todo: fix the dtype issue that causes a numpy warning every time.
         with warnings.catch_warnings():
@@ -46,12 +60,31 @@ class Wrapper(Environment[TEnvState, TEnvParams]):
             warnings.simplefilter("ignore", UserWarning)
             return self.env.observation_space(params or self.default_params)
 
-    @property
-    def default_params(self) -> EnvParams:
-        return self.env.default_params
+    def get_obs(  # type: ignore[override]
+        self,
+        state: TEnvState,
+        params: TEnvParams | None = None,
+        key: chex.PRNGKey | None = None,
+    ) -> chex.Array:
+        """Applies observation function to state."""
+        if key is None:
+            return self.env.get_obs(state, params)
+        # note: type signature of base class method is misleading!
+        # return self.env.get_obs(state, key, params)
+        return self.env.get_obs(state, key=key, params=params)
+
+    def is_terminal(self, state: TEnvState, params: TEnvParams) -> jnp.ndarray:
+        """Check whether state transition is terminal."""
+        return self.env.is_terminal(state, params)
+
+    def discount(self, state: TEnvState, params: TEnvParams) -> jnp.ndarray:
+        """Return a discount of zero if the episode has terminated."""
+        return self.env.discount(state, params)
 
     # provide proxy access to regular attributes of wrapped object
     def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(f"'private' attribute {name} not found on wrapper {self}.")
         return getattr(self.env, name)
 
     @partial(jax.jit, static_argnums=(0, 2))
