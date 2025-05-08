@@ -5,6 +5,7 @@
 #SBATCH --cpus-per-task=112
 #SBATCH --mem=0
 #SBATCH --time=0-03:00:00
+#SBATCH --output=logs/%j/slurm-%j.out
 
 set -eof pipefail
 # TODO: Doesn't work at all, because $SLURM_TMPDIR isn't set and /tmp is apparently not the local temp dir on each node.
