@@ -231,13 +231,13 @@ def run_multiple_seeds_vmap(
     update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    # collect_transitions = jax.vmap(algo.collect_full_transitions, in_axes=(None, 0, None))
+    collect_transitions = jax.vmap(collect_transitions, in_axes=(0, None))
 
     if config.jit:
         update_step = jax.jit(update_step)
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
-        collect_transitions = jax.jit(algo.collect_transitions)
+        collect_transitions = jax.jit(collect_transitions)
 
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
@@ -540,9 +540,8 @@ def main_loop(
     ],
     collect_transitions: Callable[
         [
-            chex.PRNGKey,
             RunnerState,
-            float,
+            chex.PRNGKey,
         ],
         tuple[Transition, EnvState, dict[str, jax.Array]],
     ],
@@ -684,9 +683,8 @@ def log_gif(
     algo: Baseline,
     collect_transitions: Callable[
         [
-            chex.PRNGKey,
             RunnerState,
-            float,
+            chex.PRNGKey,
         ],
         tuple[Transition, EnvState, dict[str, jax.Array]],
     ],
@@ -700,9 +698,9 @@ def log_gif(
     assert isinstance(runner_state.train_state.timesteps, jax.Array)
 
     transitions, env_states, _infos = collect_transitions(
-        jax.random.key(123),  # FIXME # rng=
         runner_state,  # train_state=
-        0.0,  # epsilon=
+        jax.random.key(123),  # FIXME # rng=
+        # 0.0,  # epsilon=
         # env,  # env=
         # env_params,  # env_params=
         # num_steps,  # num_steps=

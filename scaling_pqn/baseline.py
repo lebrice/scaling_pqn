@@ -1024,6 +1024,9 @@ class Baseline:
         last_done = expl_state.done
         last_action = expl_state.action
         env_state = expl_state.env_state
+
+        num_envs = expl_state.done.shape[0]
+
         # hs, last_obs, last_done, last_action, env_state, rng = carry
         rng, rng_a, rng_s = jax.random.split(rng, 3)
 
@@ -1059,7 +1062,7 @@ class Baseline:
 
         random_actions = env.action_space(env_params).sample(rng_act)
         new_action = jnp.where(
-            jax.random.uniform(rng_epsilon, (config.NUM_ENVS,)) < epsilon,
+            jax.random.uniform(rng_epsilon, (num_envs,)) < epsilon,
             random_actions,
             network_actions,
         )
@@ -1151,43 +1154,46 @@ class Baseline:
 
     def collect_transitions(
         self,
-        rng: chex.PRNGKey,
         runner_state: RunnerState,
+        rng: chex.PRNGKey,
+        # train_state: CustomTrainState,
+        # rng: chex.PRNGKey,
         # env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
         # env_params: EnvParams,
-        epsilon: float,
     ):
+        """Collect transitions, including the full env state at each step, for rendering."""
+        epsilon: float = 0.0  # take the actions coming from the network
         # TODO: Use fewer environments for just creating the gif, assuming the network can still be used
-        # TODO: Check if the batch_norm layers are okay with a batch_size of one.
-        num_envs = self.config.NUM_ENVS
+        # and if we use just one env, make sure that batch_norm layers in the network are okay with that.
+        # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
+        # num_envs = 1
+        num_steps = self.config.NUM_STEPS
+        test_env = self.test_env
+        env_params = self.test_env_params
+
+        # fewer_envs_config = dataclasses.replace(
+        #     self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs
+        # )
         # env, env_params, _, _ = self.wrap_envs(
         #     env=self.env,
         #     env_params=self.env_params,
         #     base_test_env=self.base_test_env,
         #     base_test_env_params=self.base_test_env_params,
         #     # TODO: Should we also turn off the optimistic reset for the gif?
-        #     config=dataclasses.replace(self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs),
+        #     config=fewer_envs_config,
         # )
-        # algo = dataclasses.replace(self, env=env, env_params=env_params)
+        # algo = dataclasses.replace(self, env=env, env_params=env_params, config=fewer_envs_config)
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
-        # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
         # Assuming that the environment is wrapped with some vectorization wrapper.
-        num_steps = self.config.NUM_STEPS
         train_state = runner_state.train_state
         # NOTE: Starting from the existing exploration state, otherwise it gets a bit tricky
         # with the sharding and vmapping.
-        expl_state = runner_state.expl_state
+        # expl_state = runner_state.expl_state
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
 
-        env = self.test_env
-        env_params = self.test_env_params
-
-        # expl_state = ExplorationState.init(
-        #     env_key=rng, env=env, env_params=env_params, network=self.network, num_envs=num_envs
-        # )
         expl_state = ExplorationState.init(
             env_key=rng,
-            env=env,
+            env=test_env,
             env_params=env_params,
             network=self.network,
         )
@@ -1201,12 +1207,13 @@ class Baseline:
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
-                env=env,
+                env=test_env,
                 env_params=env_params,
             )
-            return (expl_state, rng), (transition, expl_state.env_state, info)
+            # Add the environment state as an output.
+            return (expl_state, rng), (transition, info, expl_state.env_state)
 
-        (_expl_state, _rng), (transitions, env_states, infos) = jax.lax.scan(
+        (_expl_state, _rng), (transitions, infos, env_states) = jax.lax.scan(
             lambda expl_state_and_rng, _unused_step_index: _step_and_return_env_state(
                 expl_state_and_rng,
                 _unused_step_index,
