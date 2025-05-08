@@ -138,10 +138,19 @@ def render_craftax(
     params: craftax.craftax.envs.craftax_symbolic_env.EnvParams,
 ) -> jax.Array | np.ndarray:
     """Render Craftax environment."""
-    # from craftax.craftax_classic.renderer import render_craftax_pixels, render_craftax_symbolic  # noqa
+    return _render_craftax(state)
+
+
+@jax.jit
+def _render_craftax(state: EnvState):
+    # lazy imports because this does jax things and we want to be able to do
+    # jax.distributed.initialize.
     from craftax.craftax.constants import BLOCK_PIXEL_SIZE_HUMAN
     from craftax.craftax.renderer import render_craftax_pixels
 
     rgb_array = render_craftax_pixels(state, BLOCK_PIXEL_SIZE_HUMAN)
-    assert isinstance(rgb_array, jax.Array)
-    return rgb_array
+    # Need to convert the data to int8, otherwise matplotlib's
+    # imshow will give this warning and clip the data in a really bad way:
+    # WARNING  Clipping input data to the valid range for imshow with RGB data
+    #   ([0..1] for floats or [0..255] for integers). Got range [0.0..255.0].
+    return rgb_array.astype(jax.numpy.uint8)

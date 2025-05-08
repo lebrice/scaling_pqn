@@ -743,13 +743,13 @@ def log_gif(
         )
         log_dir = get_log_dir(grid_pos)
         gif_path = log_dir / f"step_{current_timestep}.gif"
-        logger.info(f"Saving gif to {gif_path}")
         # Disable the "ffmpeg moviewriter not available, using Pillow" print to stderr that happens in
         # there.
         gif_path.parent.mkdir(exist_ok=True, parents=True)
         with contextlib.redirect_stderr(None):
             vis.animate(save_fname=str(gif_path))
         plt.close(vis.fig)
+        logger.info(f"Saving gif to {gif_path}")
         return {wandb_log_key: wandb.Image(str(gif_path))}
 
     map_fn_and_log_to_wandb(
