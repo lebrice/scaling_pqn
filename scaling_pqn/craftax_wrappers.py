@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import typing
@@ -12,7 +13,6 @@ import gymnax
 import gymnax.environments.spaces
 import jax
 import jax.numpy as jnp
-from flax import struct
 from gymnax.environments.environment import Environment, EnvParams, EnvState, TEnvParams, TEnvState
 from typing_extensions import TypeVar
 
@@ -355,13 +355,22 @@ class OptimisticResetVecEnvWrapper(BatchEnvWrapper[TEnvState, TEnvParams]):
         return obs, state, reward, done, info
 
 
-@struct.dataclass
-class LogEnvState:
-    env_state: Any
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class WrappedEnvState(Generic[TEnvState]):
+    env_state: TEnvState
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class LogEnvState(WrappedEnvState[TEnvState]):
+    env_state: TEnvState
     episode_returns: float
     episode_lengths: int
     returned_episode_returns: float
     returned_episode_lengths: int
+    # TODO: There's already a `time` field in the EnvState from gymnax, do we need this?
+    # (in other words, does Craftax EnvState inherit from gymnax EnvState?)
     timestep: int
 
 
@@ -378,7 +387,14 @@ class LogWrapper(Wrapper):
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, key: chex.PRNGKey, params: EnvParams | None = None):
         obs, env_state = self.env.reset(key, params)
-        state = LogEnvState(env_state, 0.0, 0, 0.0, 0, 0)
+        state = LogEnvState(
+            env_state=env_state,
+            episode_returns=0.0,
+            episode_lengths=0,
+            returned_episode_returns=0.0,
+            returned_episode_lengths=0,
+            timestep=0,
+        )
         return obs, state
 
     @partial(jax.jit, static_argnums=(0, 4))

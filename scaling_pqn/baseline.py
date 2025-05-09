@@ -400,11 +400,11 @@ class Baseline:
     @classmethod
     def wrap_env(
         cls,
-        env: Environment[EnvState, TEnvParams],
+        env: Environment[TEnvState, TEnvParams],
         env_params: TEnvParams,
         train: bool,
         config: AlgoConfig,
-    ) -> tuple[BatchEnvWrapper, EnvParams]:
+    ) -> tuple[BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams], TEnvParams]:
         env = LogWrapper(env)
         num_envs = config.NUM_ENVS if train else config.TEST_NUM_ENVS
         if config.USE_OPTIMISTIC_RESETS:
@@ -1188,37 +1188,47 @@ class Baseline:
         self,
         train_state: CustomTrainState,
         rng: chex.PRNGKey,
-        # IDEA: Make these into arguments and reuse this function in other places than just gif creation.
-        # env: BatchEnvWrapper | OptimisticResetVecEnvWrapper,
-        # env_params: EnvParams,
-        # num_envs: int,
-        # epsilon: float = 0.0,
-    ):
+        # IDEA: reuse this function in other places than just gif creation.
+        *,
+        env: Environment[TEnvState, TEnvParams],
+        env_params: TEnvParams,
+        num_envs: int = 1,
+        num_steps: int = 200,
+        epsilon: float = 0.0,
+        use_train_wrappers: bool = True,
+    ) -> tuple[Transition, LogEnvState[TEnvState], dict[str, jax.Array]]:
         """Collect transitions, including the full env state at each step, for rendering."""
         # TODO: Use fewer environments for just creating the gif, assuming the network can still be used
         # and if we use just one env, make sure that batch_norm layers in the network are okay with that.
         # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
-        epsilon: float = 0.0  # take the actions coming from the network
-        num_envs = 4  # Could be nice to change this to make a grid of runs.
-        num_steps = self.config.TEST_NUM_STEPS
-        env = self.base_test_env
-        env_params = self.base_test_env_params
+        # num_steps = self.config.TEST_NUM_STEPS
+        # env = self.base_test_env
+
+        # env = self.env
+        # env_params = self.env_params
+
+        # todo: when making a gif, we'd use fewer environments than when collecting transitions
+        # for training or testing.
+
+        # num_envs = (
+        #     4
+        #     if isinstance(
+        #         env,
+        #         CraftaxSymbolicEnv
+        #         | CraftaxPixelsEnv
+        #         | CraftaxClassicSymbolicEnv
+        #         | EnvironmentNoAutoReset,
+        #     )
+        #     else 1
+        # )
+        # env_params = self.base_test_env_params
 
         fewer_envs_config = dataclasses.replace(
-            self.config,
-            NUM_ENVS=num_envs,
+            self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs
         )
-        env, env_params, _, _ = self.wrap_envs(
-            env=env,
-            env_params=env_params,
-            base_test_env=self.base_test_env,
-            base_test_env_params=self.base_test_env_params,
-            # TODO: Should we also turn off the optimistic reset for the gif?
-            config=fewer_envs_config,
+        vec_env, vec_env_params = self.wrap_env(
+            env=env, env_params=env_params, train=use_train_wrappers, config=fewer_envs_config
         )
-        # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
-        # Assuming that the environment is wrapped with some vectorization wrapper.
-        train_state = train_state
 
         # IDEA: Could also start from some existing exploration state (or a slice of it)
         # if we wanted to reuse this function elsewhere?
@@ -1226,10 +1236,7 @@ class Baseline:
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
 
         expl_state = ExplorationState.init(
-            env_key=rng,
-            env=env,
-            env_params=env_params,
-            network=self.network,
+            env_key=rng, env=vec_env, env_params=vec_env_params, network=self.network
         )
 
         def _step_env_and_keep_env_state(
@@ -1241,8 +1248,8 @@ class Baseline:
                 _unused_step_index,
                 train_state=train_state,
                 epsilon=epsilon,
-                env=env,
-                env_params=env_params,
+                env=vec_env,
+                env_params=vec_env_params,
             )
             # Add the environment state as an output.
             return (expl_state, rng), (transition, info, expl_state.env_state)

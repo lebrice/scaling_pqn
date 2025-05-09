@@ -19,6 +19,7 @@ import hydra
 import hydra_zen
 import jax
 import jax.numpy as jnp
+import numpy as np
 import omegaconf
 import rich
 import rich.logging
@@ -26,10 +27,8 @@ import rich.pretty
 import rich.syntax
 import tqdm
 import wandb
-import xtils
-import xtils.jitpp
 import yaml
-from gymnax import EnvState
+from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
 from jax.sharding import AxisType, PartitionSpec
@@ -48,7 +47,8 @@ from scaling_pqn.baseline import (
 from scaling_pqn.config import Config
 from scaling_pqn.craftax_wrappers import LogEnvState
 from scaling_pqn.slurm_env import SlurmDistributedEnv
-from scaling_pqn.visualizer import Visualizer, render_craftax
+from scaling_pqn.utils import vmap_positionals
+from scaling_pqn.visualizer import Visualizer
 
 logger = logging.getLogger(__name__)
 
@@ -192,7 +192,10 @@ def single_run(
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
         update_step = jax.jit(update_step, donate_argnames=("runner_state",))
-        collect_transitions = jax.jit(algo.collect_transitions)
+        collect_transitions = jax.jit(
+            algo.collect_transitions,
+            static_argnames=("env", "num_steps", "num_envs", "use_train_wrappers"),
+        )
 
     test_seed = config.SEED + 123
     rng = jax.random.key(config.SEED)
@@ -234,13 +237,16 @@ def run_multiple_seeds_vmap(
     update_step = jax.vmap(update_step, in_axes=(0, None))
     initial_state = jax.vmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    collect_transitions = jax.vmap(collect_transitions, in_axes=(0, None))
+    collect_transitions = vmap_positionals(collect_transitions, in_axes=(0, None))
 
     if config.jit:
         update_step = jax.jit(update_step, donate_argnums=0)
         initial_state = jax.jit(initial_state)
         get_test_metrics = jax.jit(get_test_metrics)
-        collect_transitions = jax.jit(collect_transitions)
+        collect_transitions = jax.jit(
+            collect_transitions,
+            static_argnames=("env", "num_steps", "num_envs", "use_train_wrappers"),
+        )
 
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     test_seed = config.SEED + 123
@@ -424,7 +430,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         return runner_state, train_metrics
 
     def collect_transitions(
-        rng: chex.PRNGKey, train_state: CustomTrainState, epsilon: float
+        train_state: CustomTrainState, rng: chex.PRNGKey
     ) -> tuple[Transition, EnvState, dict[str, jax.Array]]:
         rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.size))
 
@@ -442,7 +448,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
                 PartitionSpec(),  # different env states across devices. Need to be concatenated after?
                 PartitionSpec(),  # different infos across devices. Need to be concatenated after?
             ),
-        )(rngs, train_state, epsilon)
+        )(rngs, train_state)
         return transitions, env_stats, infos
 
     if config.jit:
@@ -533,7 +539,7 @@ def run_multiple_seeds_in_grid_shard_map(algo: Baseline, config: Config) -> list
     raise NotImplementedError("TODO")
 
 
-def main_loop(
+def main_loop[**P](
     algo: Baseline,
     config: Config,
     initial_state: Callable[[jax.Array], RunnerState],
@@ -542,7 +548,8 @@ def main_loop(
         [RunnerState, jax.Array], tuple[RunnerState, dict[str, jax.Array] | Metrics]
     ],
     collect_transitions: Callable[
-        [CustomTrainState, chex.PRNGKey], tuple[Transition, EnvState, dict[str, jax.Array]]
+        Concatenate[CustomTrainState, chex.PRNGKey, P],
+        tuple[Transition, LogEnvState | EnvState, dict[str, jax.Array]],
     ],
     wandb_run: Run | WandbRuns,
     rng: jax.Array,
@@ -585,27 +592,29 @@ def main_loop(
         step=current_timestep,
     )
 
-    @xtils.jitpp.jit
-    def _get_data_for_gif(runner_state: RunnerState):
+    def make_and_log_gif(runner_state: RunnerState):
+        if jax.process_index() != 0:
+            logger.debug("Not logging gif because not process 0.")
         transitions, env_states, _infos = collect_transitions(
             runner_state.train_state,  # train_state=
             jax.random.key(123),  # FIXME # rng=
             # 0.0,  # epsilon=
             # env,  # env=
+            env=algo.env,
+            env_params=algo.env_params,
+            num_steps=algo.config.NUM_STEPS,
+            num_envs=4,
+            epsilon=0.0,
+            use_train_wrappers=False,
             # env_params,  # env_params=
             # num_steps,  # num_steps=
             # False,  # train=
         )
-        return env_states, transitions.reward
-
-    def make_and_log_gif(runner_state: RunnerState):
-        if jax.process_index() != 0:
-            logger.debug("Not logging gif because not process 0.")
-        env_states, rewards = _get_data_for_gif(runner_state)
         log_gif(
-            algo,
+            algo.env,
+            algo.env_params,
             env_states=env_states,
-            rewards=rewards,
+            rewards=transitions.reward,
             wandb_run=wandb_run,
             runner_state=runner_state,
             current_timestep=runner_state.train_state.timesteps,
@@ -694,8 +703,9 @@ def main_loop(
 
 # todo: Try to run this as a callback with vmap, just once, without getting too deep into that rabbit hole.
 def log_gif(
-    algo: Baseline,
-    env_states: EnvState,
+    env: Environment[TEnvState, TEnvParams],
+    env_params: TEnvParams,
+    env_states: TEnvState,
     rewards: jax.Array,
     wandb_run: WandbRuns,
     runner_state: RunnerState,
@@ -711,47 +721,43 @@ def log_gif(
     else:
         assert isinstance(env_states, EnvState)
 
-    assert False, type(env_states)
-
     # AttributeError: 'EnvState' object has no attribute 'map'
-    def write_gif(
-        grid_pos: tuple[int, ...], frames: jax.Array, env_states: EnvState, rewards: jax.Array
-    ) -> Path:
-        gif_path = get_log_dir(grid_pos) / f"step_{current_timestep}.gif"
-        vis = Visualizer(
-            algo.env,  # need to use the unwrapped, base env for this since it uses singledispatch.
-            algo.env_params,
-            state_seq_arg=env_states,  # first env only here.
-            reward_seq_arg=rewards,
-            frames=frames,
-        )
-        gif_path.parent.mkdir(exist_ok=True, parents=True)
-        with contextlib.redirect_stderr(None):
-            vis.animate(save_fname=str(gif_path))
-        plt.close(vis.fig)
-        logger.info("Saving gif to %s", gif_path)
-        return gif_path
+    # def write_gif(
+    #     grid_pos: tuple[int, ...], frames: jax.Array, env_states: EnvState, rewards: jax.Array
+    # ) -> Path:
 
-    def make_fig(grid_pos: tuple[int, ...], env_states: EnvState, rewards: jax.Array):
+    def make_gif(grid_pos: tuple[int, ...], env_states: EnvState, rewards: jax.Array):
         # Rearrange to have the 'batch' dimension first.
         env_states, rewards = jax.tree.map(
             lambda v: einops.rearrange(v, "t b ... -> b t ..."), (env_states, rewards)
         )
-        # Get all frames for all envs of images in one shot with jax and vmap
-        frames = jax.vmap(jax.vmap(render_craftax))(env_states)
+
+        gif_path = get_log_dir(grid_pos) / f"step_{current_timestep}.gif"
+        # need to use the unwrapped, base env for this since it uses singledispatch.
+        vis = Visualizer(env, env_params, state_seq_arg=env_states, reward_seq_arg=rewards)
+        gif_path.parent.mkdir(exist_ok=True, parents=True)
+        with contextlib.redirect_stderr(None):  # silence "missing ffmpeg, using imageio" warning
+            vis.animate(save_fname=str(gif_path))
+        plt.close(vis.fig)
+        logger.info("Saving gif to %s", gif_path)
+
+        if vis.prerendered_frames:
+            # We have all frames for all envs of images in one shot with jax and vmap
+            video = wandb.Video(np.asarray(vis.prerendered_frames), fps=10)
+        else:
+            # Get all frames for all envs of images in one shot with jax and vmap
+            video = wandb.Video(str(gif_path), fps=10, format="gif")
         # Create the gif with the frames from only one env for now.
         # TODO: is it better to log it as a video or as a gif? What's more efficient?
         return {
-            wandb_log_key + "/video": wandb.Video(frames, fps=10),
-            wandb_log_key: wandb.Image(
-                str(write_gif(grid_pos, frames[0], slice_obj(env_states, 0), rewards[0]))
-            ),
+            f"{wandb_log_key}/gif": wandb.Image(str(gif_path)),
+            f"{wandb_log_key}/video": video,
         }
 
     map_fn_and_log_to_wandb(
         wandb_run,
         current_timestep,
-        make_fig,
+        make_gif,
         env_states=env_states,
         rewards=rewards,
     )

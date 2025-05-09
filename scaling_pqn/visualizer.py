@@ -1,11 +1,14 @@
+import logging
+import operator
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Generic
 
 import craftax
 import craftax.craftax
 import craftax.craftax.envs
 import craftax.craftax.envs.craftax_symbolic_env
 import craftax.environment_base
+import einops
 import jax
 import matplotlib.axes
 import matplotlib.image
@@ -19,6 +22,8 @@ from matplotlib import pyplot as plt
 
 from scaling_pqn.craftax_wrappers import Wrapper
 
+logger = logging.getLogger(__name__)
+
 intervals: dict[str, int] = {
     "Acrobot-v1": 50,
     "CartPole-v1": 50,
@@ -29,7 +34,7 @@ intervals: dict[str, int] = {
 """Delay between frames in milliseconds for specific environments."""
 
 
-class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
+class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
     def __init__(
         self,
         env_arg: Environment[TEnvState, TEnvParams],
@@ -46,12 +51,54 @@ class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
         self.interval = intervals.get(self.env.name, int(1000 / 24))  # 24 fps by default?
         self.prerendered_frames: jax.Array | None = frames
 
+        if isinstance(self.state_seq, craftax.craftax.envs.craftax_symbolic_env.EnvState):
+            # Can pre-render all the frames at once efficiently with jax.vmap!
+            assert isinstance(self.reward_seq, jax.Array)
+            if self.reward_seq.ndim == 1:
+                frames = jax.vmap(render_craftax)(self.state_seq)
+                assert isinstance(frames, jax.Array)
+                self.prerendered_frames = frames
+            else:
+                assert self.reward_seq.ndim == 2
+                # Render all frames in all envs:
+                frames = jax.vmap(jax.vmap(render_craftax))(self.state_seq)
+                assert isinstance(frames, jax.Array)
+                num_envs = self.reward_seq.shape[0]
+                n1, n2 = get_rec_size(num_envs)
+                frames = einops.rearrange(
+                    frames,
+                    "(n1 n2) t c h w -> t c (n1 h) (n2 w)",
+                    n1=n1,
+                    n2=n2,
+                )
+                self.prerendered_frames = frames
+
+            # If the env is not a craftax env, then we need to slice the state and rewards for each env.
+        elif not isinstance(self.state_seq, Sequence):
+            assert isinstance(self.reward_seq, jax.Array)
+            if self.reward_seq.ndim == 1:
+                self.state_seq = [
+                    jax.tree.map(operator.itemgetter(t), self.state_seq)
+                    for t in range(self.reward_seq.shape[0])
+                ]
+            elif self.reward_seq.ndim == 2:
+                env_index = 0
+                self.state_seq = [
+                    jax.tree.map(operator.itemgetter((t, env_index)), self.state_seq)
+                    for t in range(self.reward_seq.shape[0])
+                ]
+                self.reward_seq = self.reward_seq[:, env_index]
+            else:
+                raise NotImplementedError(
+                    f"Reward sequence should be 1d or 2d, but got shape {self.reward_seq.shape}"
+                )
+
     def animate(
         self,
         save_fname: str | None = "test.gif",
         view: bool = False,
     ):
-        """Anim for 2D fct - x (#steps, #pop, 2) & fitness (#steps, #pop)."""
+        return super().animate(save_fname=save_fname, view=view)
         ani = animation.FuncAnimation(
             self.fig,
             self.update,
@@ -88,28 +135,26 @@ class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
             "FourRooms-misc",
         ]:
             return super().init()
-        # TODO: For craftax envs, use a vmapped rendering function to get all frames at once.
 
         # Craftax env or other weird env: Call the generic function.
-        assert isinstance(self.state_seq, EnvState), self.state_seq
-        if self.prerendered_frames is None:
-            self.prerendered_frames = jax.vmap(render_craftax)(self.state_seq)
-        assert isinstance(self.prerendered_frames, jax.Array)
-        self.ax.set_xticks([])
-        self.ax.set_yticks([])
-        self.im = self.ax.imshow(self.prerendered_frames[0])
-
-        # self.im = init(
-        #     self.ax,
-        #     self.env,
-        #     self.state_seq[0],
-        #     self.env_params,
-        # )
+        if self.prerendered_frames is not None:
+            # Craftax env or other jax-based env where we pre-rendered all the frames.
+            self.ax.set_xticks([])
+            self.ax.set_yticks([])
+            self.im = self.ax.imshow(self.prerendered_frames[0])
+        else:
+            assert isinstance(self.state_seq, Sequence)
+            _init(
+                self.ax,
+                self.env,
+                self.state_seq[0],
+                self.env_params,
+            )
         # Calling super is fine even if the env isn't supported, because
         # the if statements in the base class function arent used, and the
         # common last block (updating the figure and such) is still called.
         # This avoids a copy the last codeblock from the base class method.
-        super().init()
+        return super().init()
 
     def update(self, frame: int):
         if self.env.name in [
@@ -132,16 +177,14 @@ class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
             return super().update(frame)
 
         # IDEA: Render all the frames in advance, then just use them here.
-        assert self.prerendered_frames is not None
-        rgb_array = self.prerendered_frames[frame]
-        self.im.set_data(rgb_array)
-        # Craftax env or other env: Call the generic function.
-        # self.im = update(
-        #     self.im,
-        #     self.env,
-        #     self.state_seq[frame],
-        #     self.env_params,
-        # )
+        if self.prerendered_frames is not None:
+            rgb_array = self.prerendered_frames[frame]
+            self.im.set_data(rgb_array)
+        else:
+            # other env: Call the generic function.
+            assert isinstance(self.state_seq, Sequence)
+            rgb_array = render_env(self.env, state=self.state_seq[frame], params=self.env_params)
+            self.im.set_data(rgb_array)
         # Calling super is fine even if the env isn't supported, because
         # the if statements in the base class function arent used, and the
         # common last block (updating the figure and such) is still called.
@@ -149,7 +192,21 @@ class Visualizer[TEnvState: EnvState, TEnvParams: EnvParams](GymnaxVisualizer):
         return super().update(frame)
 
 
-def init(
+def get_rec_size(num_elements: int) -> tuple[int, int]:
+    """Returns as square as possible size for the given number of elements."""
+    # Get the square root of the number of elements
+    sqrt = int(np.sqrt(num_elements))
+    # Check if the number of elements is a perfect square
+    if sqrt * sqrt == num_elements:
+        return (sqrt, sqrt)
+    # If not, find the next largest factor
+    for i in range(sqrt, 0, -1):
+        if num_elements % i == 0:
+            return (i, num_elements // i)
+    return (1, num_elements)  # Fallback to 1 x num_elements
+
+
+def _init(
     ax: matplotlib.axes.Axes,
     env: Environment[TEnvState, TEnvParams],
     state: TEnvState,
@@ -162,7 +219,7 @@ def init(
     return ax.imshow(rgb_array)
 
 
-def update(
+def _update(
     im: matplotlib.image.AxesImage | Any,
     env: Environment[TEnvState, TEnvParams],
     state: TEnvState,
