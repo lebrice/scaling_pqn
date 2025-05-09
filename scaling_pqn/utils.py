@@ -1,7 +1,8 @@
 import dataclasses
+import functools
 import os
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Sequence
 from pathlib import Path
 from typing import Any, overload
 
@@ -15,7 +16,34 @@ from omegaconf import DictConfig
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static, is_annotated_static
 
+AxisName = Hashable
+
 SCRATCH = Path(os.environ["SCRATCH"]) if "SCRATCH" in os.environ else None
+
+
+def vmap_positionals[**P, OutT](
+    fn: Callable[P, OutT],
+    in_axes: int | None | Sequence[Any] = 0,
+    out_axes: Any = 0,
+    axis_name: AxisName | None = None,
+    axis_size: int | None = None,
+    spmd_axis_name: AxisName | tuple[AxisName, ...] | None = None,
+):
+    """
+    vmap the function only along the positional arguments.
+    """
+
+    def _wrapper(*args: P.args, **kwargs: P.kwargs) -> OutT:
+        return jax.vmap(
+            functools.partial(fn, **kwargs),
+            in_axes=in_axes,
+            out_axes=out_axes,
+            axis_name=axis_name,
+            axis_size=axis_size,
+            spmd_axis_name=spmd_axis_name,
+        )(*args)
+
+    return _wrapper
 
 
 @typing.dataclass_transform(frozen_default=True, kw_only_default=True)
