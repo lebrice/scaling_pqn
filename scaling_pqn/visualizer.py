@@ -84,7 +84,7 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
 
             # If the env is not a craftax env, then we need to slice the state and rewards for each env.
         elif not isinstance(self.state_seq, Sequence):
-            assert isinstance(self.reward_seq, jax.Array)
+            assert isinstance(self.reward_seq, jax.Array), (self.reward_seq, type(self.reward_seq))
             if self.reward_seq.ndim == 1:
                 self.state_seq = [
                     jax.tree.map(operator.itemgetter(t), self.state_seq)

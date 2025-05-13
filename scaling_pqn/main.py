@@ -23,6 +23,7 @@ import numpy as np
 import omegaconf
 import rich
 import rich.logging
+import rich.pretty
 import rich.syntax
 import tqdm
 import wandb
@@ -367,7 +368,25 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         memory_transitions=1,  # type: ignore (num_envs dim)
         expl_state=0,  # type: ignore
         # test_metrics=test_metrics,
-        rng=0,  # type: ignore
+        rng=None,  # type: ignore
+    )
+    more_envs_config = dataclasses.replace(
+        algo.config,
+        NUM_ENVS=algo.config.NUM_ENVS * mesh.shape["batch"],
+        TEST_NUM_ENVS=algo.config.NUM_ENVS * mesh.shape["batch"],
+    )
+    algo = dataclasses.replace(
+        algo,
+        train_env=algo.wrap_env(
+            algo.env, env_params=algo.env_params, train=True, config=more_envs_config
+        ),
+        test_env=algo.wrap_env(
+            algo.base_test_env,
+            env_params=algo.base_test_env_params,
+            train=False,
+            config=more_envs_config,
+        ),
+        config=more_envs_config,
     )
 
     def initial_state(rng: jax.Array) -> RunnerState:
@@ -375,7 +394,12 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             state = jax.vmap(
                 algo.initial_state,
                 in_axes=(None, 0),
-                out_axes=runner_state_vmap_axes,
+                out_axes=RunnerState(
+                    train_state=None,  # type: ignore
+                    memory_transitions=1,  # type: ignore
+                    expl_state=0,  # type: ignore
+                    rng=None,  # type: ignore
+                ),
             )(rng, env_rngs)
             assert isinstance(state, RunnerState)
             state = dataclasses.replace(
@@ -392,9 +416,8 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             return state
 
         # assert False, jax.typeof(algo.initial_state(rng, rng).memory_transitions.reward)
-        env_rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(
-            rng, jnp.arange(mesh.shape["batch"])
-        )
+        env_rngs = jax.vmap(jax.random.key)(jnp.arange(mesh.shape["batch"]))
+        # env_rngs = jax.device_put(env_rngs, jax.NamedSharding(mesh, PartitionSpec("batch")))
         state = shard_map(
             _initial_state,
             mesh=mesh,
@@ -420,7 +443,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         )
         # rngs = jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("batch")))
 
-        def _collect_and_concat(_train_state, _rngs):
+        def _collect_transitions(_train_state, _rngs):
             transitions, env_states, infos = vmap_positionals(
                 algo.collect_transitions,
                 # in_axes=(0, 0),
@@ -436,14 +459,15 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
                 epsilon=epsilon,
                 use_train_wrappers=use_train_wrappers,
             )
-            # t 1 num_envs -> t 1 batch*num_envs
-            transitions, env_states, infos = jax.lax.all_gather(
-                (transitions, env_states, infos), axis_name="batch", axis=2, tiled=True
-            )
-            # t 1 batch*num_envs -> t batch*num_envs
+
+            # t 1 num_envs -> t num_envs
             transitions, env_states, infos = jax.tree_map(
                 lambda v: einops.rearrange(v, "t 1 batch_num_envs ... -> t batch_num_envs ..."),
                 (transitions, env_states, infos),
+            )
+            # t num_envs -> t batch*num_envs
+            transitions, env_states, infos = jax.lax.all_gather(
+                (transitions, env_states, infos), axis_name="batch", axis=1, tiled=True
             )
             # print(f"{jax.tree.map(jax.typeof, transitions)=}")
             # print(f"{jax.tree.map(jax.typeof, env_states)=}")
@@ -451,25 +475,25 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             return transitions, env_states, infos
 
         transitions, env_states, infos = shard_map(
-            lambda train_state, rngs: _collect_and_concat(
-                train_state,
-                rngs,
-                # env=env,
-                # env_params=env_params,
-                # num_envs=num_envs,
-                # num_steps=num_steps,
-                # epsilon=epsilon,
-                # use_train_wrappers=use_train_wrappers,
-            ),
+            _collect_transitions,
             mesh=mesh,
             # same train state across devices, Different rng on each device.
             in_specs=(PartitionSpec(), PartitionSpec("batch")),
             # Same Transitions, env states, infos on all devices (concatenated).
-            out_specs=(PartitionSpec(), PartitionSpec(), PartitionSpec()),
+            out_specs=(
+                PartitionSpec(),
+                PartitionSpec(),
+                PartitionSpec(),
+                # Alternatively (enables check_rep=True below!)
+                # PartitionSpec(None, "batch"),
+                # PartitionSpec(None, "batch"),
+                # PartitionSpec(None, "batch"),
+            ),
             check_rep=False,  # todo: fix the issue that prevents this from being used.
         )(train_state, rngs)
 
         # Concatenate along the batch axis.
+        # TODO: Getting "unbound axis 'batch'"" error!
         # NOTE: Might be inefficient to transfer buffers between devices.
         # Couldn't we keep the output sharded and do `jax.device_get` only as needed?
         # transitions, env_states, infos = jax.tree.map(
@@ -479,26 +503,27 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
 
         return transitions, env_states, infos
 
-    def get_test_metrics(train_state: CustomTrainState, rng: jax.Array) -> dict[str, jax.Array]:
+    def _get_test_metrics(train_state: CustomTrainState, rng: jax.Array) -> dict[str, jax.Array]:
         test_rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(
             rng, jnp.arange(mesh.shape["batch"])
         )
-        # _transitions, _env_states, infos = vmap_positionals(
-        #     collect_transitions, in_axes=(None, 0)
-        # )(
-        #     train_state,
-        #     test_rngs,
-        #     env=algo.base_test_env,
-        #     env_params=algo.base_test_env_params,
-        #     num_envs=algo.config.TEST_NUM_ENVS,
-        #     num_steps=algo.config.TEST_NUM_STEPS,
-        #     epsilon=algo.config.EPS_TEST,
-        #     use_train_wrappers=False,
-        # )
-        # metrics = jax.lax.pmean(
-        #     jnp.mean(infos, where=infos["returned_episode"]), axis_name="batch"
-        # )
-        # return metrics
+        _transitions, _env_states, infos = vmap_positionals(
+            collect_transitions, in_axes=(None, 0)
+        )(
+            train_state,
+            test_rngs,
+            env=algo.base_test_env,
+            env_params=algo.base_test_env_params,
+            num_envs=algo.config.TEST_NUM_ENVS,
+            num_steps=algo.config.TEST_NUM_STEPS,
+            epsilon=algo.config.EPS_TEST,
+            use_train_wrappers=False,
+        )
+        metrics = jax.lax.pmean(
+            jax.tree.map(lambda v: jnp.mean(v, where=infos["returned_episode"]), infos),
+            axis_name="batch",
+        )
+        return metrics
 
         # train_state = flax.jax_utils.replicate(train_state, devices=mesh.devices)
 
@@ -512,49 +537,24 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         )(train_state, test_rngs)
         return test_metrics
 
-    def update_step(
-        runner_state: RunnerState, step: jax.Array
-    ) -> tuple[RunnerState, dict[str, jax.Array]]:
-        def _update_step(
-            runner_state: RunnerState, step: jax.Array
-        ) -> tuple[RunnerState, dict[str, jax.Array] | Metrics]:
-            runner_state, metrics = jax.vmap(
-                algo.update_step,
-                # Trying to be more precise about the vmapping of the runner_state.
-                in_axes=(runner_state_vmap_axes, None),
-                out_axes=(runner_state_vmap_axes, 0),
-                # axis_name="batch",
-            )(runner_state, step)
-
-            # runner_state, metrics = algo.update_step(
-            #     runner_state,
-            #     step,
-            # )
-            assert False, jax.typeof(runner_state.train_state.params["BatchRenorm_0"]["bias"])
-            runner_state = dataclasses.replace(
-                runner_state,
-                train_state=jax.device_put_replicated(runner_state.train_state, mesh.devices),
-            )
-            return runner_state, metrics
-
-        runner_state, train_metrics = shard_map(
-            _update_step,
-            mesh=mesh,
-            in_specs=(runner_state_partitionspec, PartitionSpec()),
-            # note: there's already a pmean in update_step across the batch axis for the train metrics.
-            out_specs=(
-                runner_state_partitionspec,
-                PartitionSpec(),
-            ),
-            check_rep=False,  # todo: fix the issue that prevents this being used.
-        )(runner_state, step)
-        # train_metrics = jax.lax.pmean(dp_train_metrics, axis_name="batch")
-        # todo: Need to double-check that the `runner_state.train_state` is identical across devices!
-        # runner_state = dataclasses.replace(
-        #     runner_state,
-        #     train_state=jax.device_put_replicated(runner_state.train_state, devices=mesh.devices),
-        # )
-        return runner_state, train_metrics
+    get_test_metrics = shard_map(
+        lambda train_state, rng: jax.vmap(algo.get_test_metrics, in_axes=(None, 0))(
+            train_state,
+            jax.vmap(jax.random.fold_in, in_axes=(None, 0))(rng, jnp.arange(mesh.shape["batch"])),
+        ),
+        mesh=mesh,
+        in_specs=(PartitionSpec(), PartitionSpec("batch")),
+        out_specs=PartitionSpec(),
+        check_rep=False,
+    )
+    update_step = shard_map(
+        algo.update_step,
+        mesh=mesh,
+        in_specs=(runner_state_partitionspec, PartitionSpec()),
+        # note: there's already a pmean in update_step across the batch axis for the train metrics.
+        out_specs=(runner_state_partitionspec, PartitionSpec()),
+        check_rep=False,  # todo: fix the issue that prevents this being used.
+    )
 
     if config.jit:
         initial_state = jax.jit(initial_state)
@@ -598,7 +598,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             rng=rng,
             test_rng=test_rng,
         )
-    return jax.device_get(results)
+    return jax.device_put(results, jax.NamedSharding(mesh, PartitionSpec()))
 
 
 def wandb_init[**P, OutT](
@@ -674,6 +674,10 @@ def main_loop[**P](
 
     runner_state = time_fn(initial_state)(rng)
     assert isinstance(runner_state, RunnerState)
+    logger.info(
+        "Initial runner state: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, runner_state))
+    )
+
     current_timestep = int(_first_val(runner_state.train_state.timesteps))
 
     # Log at least every after each 5 % of the total number of updates

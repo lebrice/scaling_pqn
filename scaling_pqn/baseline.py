@@ -400,7 +400,7 @@ class Baseline:
         env_params: TEnvParams,
         train: bool,
         config: AlgoConfig,
-    ) -> tuple[BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams], TEnvParams]:
+    ) -> BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams]:
         env = LogWrapper(env)
         num_envs = config.NUM_ENVS if train else config.TEST_NUM_ENVS
         if config.USE_OPTIMISTIC_RESETS:
@@ -411,7 +411,7 @@ class Baseline:
             )
         else:
             env = BatchEnvWrapper(env, num_envs=num_envs)
-        return env, env_params
+        return env
 
     @classmethod
     def make_network(
@@ -528,11 +528,24 @@ class Baseline:
             train_env,
             expl_state.network_output.action.shape,
         )
+
+        # Attempt to get the carry input and output to be replicated the same way, doesn't work!
+        # (expl_state, _rng), (_first_memory_transition, _first_infos) = self._step_env(
+        #     (expl_state, initial_buffer_key),
+        #     jnp.asarray(0),
+        #     train_state=train_state,
+        #     epsilon=1.0,  # random actions
+        #     env=self.train_env,
+        #     env_params=self.train_env_params,
+        #     reward_scale=self.config.REW_SCALE,
+        # )
+
         (expl_state, env_rng_after_exploration), (memory_transitions, _infos) = jax.lax.scan(
             lambda expl_state_and_rng, _update_index: self._random_step(
                 expl_state_and_rng, _update_index, train_state=train_state
             ),
             init=(expl_state, initial_buffer_key),
+            # FIXME: Cheating by 1 step here.
             xs=jnp.arange(config.NUM_STEPS + config.MEMORY_WINDOW),
             length=(config.NUM_STEPS + config.MEMORY_WINDOW),
             # desc="Collecting initial random transitions",
@@ -540,6 +553,16 @@ class Baseline:
             # unit_scale=env_steps_per_loop_iteration,
             # unit="Environment steps",
         )
+        # memory_transitions = jax.tree.map(
+        #     lambda first, next: jnp.concatenate([jnp.expand_dims(first, 0), next], axis=1),
+        #     _first_memory_transition,
+        #     memory_transitions,
+        # )
+        # _infos = jax.tree_map(
+        #     lambda first, next: jnp.concatenate([first, next], axis=0),
+        #     _first_infos,
+        #     _infos,
+        # )
         # TODO: Trying to set the rng of the RunnerState that is returned to be different for each
         # data-parallel worker
         # new_rng = env_rng_after_exploration
@@ -1191,9 +1214,10 @@ class Baseline:
             TEST_NUM_ENVS=num_envs,
             TEST_NUM_STEPS=num_steps,
         )
-        vec_env, vec_env_params = self.wrap_env(
+        vec_env = self.wrap_env(
             env=env, env_params=env_params, train=use_train_wrappers, config=fewer_envs_config
         )
+        vec_env_params = env_params
 
         # IDEA: Could also start from some existing exploration state (or a slice of it)
         # if we wanted to reuse this function elsewhere?
