@@ -539,11 +539,19 @@ class Baseline:
         #     env_params=self.train_env_params,
         #     reward_scale=self.config.REW_SCALE,
         # )
-
         (expl_state, env_rng_after_exploration), (memory_transitions, _infos) = jax.lax.scan(
-            lambda expl_state_and_rng, _update_index: self._random_step(
-                expl_state_and_rng, _update_index, train_state=train_state
+            lambda expl_state_and_rng, _update_index: self._step_env(
+                expl_state_and_rng,
+                _update_index,
+                train_state=train_state,
+                epsilon=1.0,  # random actions
+                env=self.train_env,
+                env_params=self.train_env_params,
+                reward_scale=self.config.REW_SCALE,
             ),
+            # self._random_step(
+            #     expl_state_and_rng, _update_index, train_state=train_state
+            # ),
             init=(expl_state, initial_buffer_key),
             # FIXME: Cheating by 1 step here.
             xs=jnp.arange(config.NUM_STEPS + config.MEMORY_WINDOW),
