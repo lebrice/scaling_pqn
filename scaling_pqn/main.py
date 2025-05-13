@@ -290,23 +290,26 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     assert config.NUM_SEEDS % num_devices == 0, (
         f"Can't distribute seeds between gpus: {config.NUM_SEEDS=} is not divisible by {jax.device_count()=}"
     )
-    # Base case: Simple, single-seed, single-device run:
-    update_step = algo.update_step
-    initial_state = algo.initial_state
-    get_test_metrics = algo.get_test_metrics
-    collect_transitions = algo.collect_transitions
 
     # Vmap to run multiple seeds in parallel on each device
-    update_step = jax.vmap(update_step, in_axes=(0, None))
-    initial_state = jax.vmap(initial_state, in_axes=(0,))
-    get_test_metrics = jax.vmap(get_test_metrics, in_axes=(0, None))
-    collect_transitions = vmap_positionals(algo.collect_transitions, in_axes=(0, None))
+    update_step = jax.vmap(algo.update_step, in_axes=(0, None))
+    initial_state = jax.vmap(algo.initial_state, in_axes=(0,))
+    get_test_metrics = jax.vmap(algo.get_test_metrics, in_axes=(0, None))
+    _collect_transitions = vmap_positionals(algo.collect_transitions, in_axes=(0, None))
 
     # Pmap to run on multiple devices
     update_step = jax.pmap(update_step, in_axes=(0, None), donate_argnums=0)
     initial_state = jax.pmap(initial_state, in_axes=(0,))
     get_test_metrics = jax.pmap(get_test_metrics, in_axes=(0, None))
-    collect_transitions = jax.pmap(collect_transitions, in_axes=(0, None))
+
+    # collect_transitions = lambda _train_state, _rng, **kwargs: jax.pmap(
+    #     functools.partial(collect_transitions, **kwargs), in_axes=(0, None)
+    # )(_train_state, _rng)
+    def collect_transitions(train_state, rng, **kwargs):
+        return jax.pmap(
+            lambda _train_state, _rng: _collect_transitions(_train_state, _rng, **kwargs),
+            in_axes=(0, None),
+        )(train_state, rng)
 
     if not config.jit:
         logger.warning(f"Ignoring {config.jit=} because jax.pmap already jits the functions.")
@@ -695,11 +698,7 @@ def main_loop[**P](
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.debug("Initial test metrics: %s", test_metrics["returned_episode_returns"])
-    wandb_log(
-        wandb_run,
-        jax.device_get(add_prefix("test/", test_metrics)),
-        step=current_timestep,
-    )
+    wandb_log(wandb_run, add_prefix("test/", test_metrics), step=current_timestep)
 
     def make_and_log_gif(runner_state: RunnerState):
         transitions, env_states, _infos = collect_transitions(
@@ -762,11 +761,7 @@ def main_loop[**P](
         assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
 
         if step % log_interval == 0:
-            wandb_log(
-                wandb_run,
-                jax.device_get(add_prefix("train/", train_metrics)),
-                step=runner_state.train_state.timesteps,
-            )
+            wandb_log(wandb_run, add_prefix("train/", train_metrics), step=current_timestep)
 
         if step % test_interval == 0:
             start = time.time()
@@ -787,11 +782,7 @@ def main_loop[**P](
             logger.info(
                 "Test metrics at step %s: %s", step, test_metrics["returned_episode_returns"]
             )
-            wandb_log(
-                wandb_run,
-                jax.device_get(add_prefix("test/", test_metrics)),
-                step=current_timestep,
-            )
+            wandb_log(wandb_run, add_prefix("test/", test_metrics), step=current_timestep)
     make_and_log_gif(runner_state)
 
     assert train_metrics is not None
@@ -854,7 +845,7 @@ def log_gif(
             video = wandb.Video(np.asarray(vis.prerendered_frames), fps=10)
         else:
             # Get all frames for all envs of images in one shot with jax and vmap
-            video = wandb.Video(str(gif_path), fps=10, format="gif")
+            video = wandb.Video(str(gif_path), format="gif")
         # Create the gif with the frames from only one env for now.
         # TODO: is it better to log it as a video or as a gif? What's more efficient?
         return {
