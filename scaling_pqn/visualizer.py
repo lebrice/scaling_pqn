@@ -1,13 +1,9 @@
 import logging
 import operator
+import typing
 from collections.abc import Sequence
 from typing import Any, Generic
 
-import craftax
-import craftax.craftax
-import craftax.craftax.envs
-import craftax.craftax.envs.craftax_symbolic_env
-import craftax.environment_base
 import einops
 import jax
 import matplotlib.axes
@@ -51,6 +47,11 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
         self.interval = intervals.get(self.env.name, int(1000 / 24))  # 24 fps by default?
         self.prerendered_frames: jax.Array | None = frames
 
+        import craftax.craftax.envs.craftax_symbolic_env
+
+        render_env.register(CraftaxSymbolicEnv, _render_craftax_handler)  # type: ignore
+        render_env.register(CraftaxSymbolicEnvNoAutoReset, _render_craftax_handler)  # type: ignore
+
         if isinstance(self.state_seq, craftax.craftax.envs.craftax_symbolic_env.EnvState):
             # Can pre-render all the frames at once efficiently with jax.vmap!
             assert isinstance(self.reward_seq, jax.Array)
@@ -59,12 +60,16 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
                 assert isinstance(frames, jax.Array)
                 self.prerendered_frames = frames
             else:
-                assert self.reward_seq.ndim == 2
+                assert self.reward_seq.ndim == 2, self.reward_seq.shape
                 # Render all frames in all envs:
+                # state_seq = jax.tree.map(
+                #     lambda v: einops.rearrange(v, "N, t, ... -> t N ..."), self.state_seq
+                # )
                 frames = jax.vmap(jax.vmap(render_craftax))(self.state_seq)
                 assert isinstance(frames, jax.Array)
                 num_envs = self.reward_seq.shape[0]
                 n1, n2 = get_rec_size(num_envs)
+                # place the frames in a n1xn2 grid
                 frames = einops.rearrange(
                     frames,
                     "(n1 n2) t c h w -> t c (n1 h) (n2 w)",
@@ -72,6 +77,9 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
                     n2=n2,
                 )
                 self.prerendered_frames = frames
+            # else:
+            # assert self.reward_seq.ndim == 3, self.reward_seq.shape
+            # rewards = einops.rearrange("t batch envs -> ()")
 
             # If the env is not a craftax env, then we need to slice the state and rewards for each env.
         elif not isinstance(self.state_seq, Sequence):
@@ -151,7 +159,7 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
                 self.env_params,
             )
         # Calling super is fine even if the env isn't supported, because
-        # the if statements in the base class function arent used, and the
+        # the if statements in the base class function aren't used, and the
         # common last block (updating the figure and such) is still called.
         # This avoids a copy the last codeblock from the base class method.
         return super().init()
@@ -186,7 +194,7 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
             rgb_array = render_env(self.env, state=self.state_seq[frame], params=self.env_params)
             self.im.set_data(rgb_array)
         # Calling super is fine even if the env isn't supported, because
-        # the if statements in the base class function arent used, and the
+        # the if statements in the base class function aren't used, and the
         # common last block (updating the figure and such) is still called.
         # This avoids a copy the last codeblock from the base method.
         return super().update(frame)
@@ -238,12 +246,31 @@ def render_wrapper(env: Wrapper, state: EnvState, params: EnvParams):
     return render_env(env.env, unwrapped_state, unwrapped_params)
 
 
-@render_env.register  # type: ignore
+if typing.TYPE_CHECKING:
+    from craftax.craftax.envs.craftax_symbolic_env import (
+        CraftaxSymbolicEnv,
+        CraftaxSymbolicEnvNoAutoReset,
+    )
+    from craftax.craftax.envs.craftax_symbolic_env import (
+        EnvParams as CraftaxEnvParams,
+    )
+    from craftax.craftax.envs.craftax_symbolic_env import (
+        EnvState as CraftaxEnvState,
+    )
+else:
+    CraftaxSymbolicEnv, CraftaxSymbolicEnvNoAutoReset, CraftaxEnvState, CraftaxEnvParams = (
+        Any,
+        Any,
+        Any,
+        Any,
+    )
+
+
+# @render_env.register  # type: ignore
 def _render_craftax_handler(
-    env: craftax.craftax.envs.craftax_symbolic_env.CraftaxSymbolicEnv
-    | craftax.craftax.envs.craftax_symbolic_env.CraftaxSymbolicEnvNoAutoReset,
-    state: craftax.craftax.envs.craftax_symbolic_env.EnvState,
-    params: craftax.craftax.envs.craftax_symbolic_env.EnvParams,
+    env: "CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset",
+    state: CraftaxEnvState,
+    params: CraftaxEnvParams,
 ) -> jax.Array | np.ndarray:
     """Render Craftax environment."""
     return render_craftax(state)

@@ -16,7 +16,6 @@ import gymnax
 import gymnax.environments.spaces
 import hydra
 import jax
-import jax.experimental
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -40,11 +39,7 @@ from scaling_pqn.craftax_wrappers import (
 )
 from scaling_pqn.networks.network import NetworkOutput
 from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
-from scaling_pqn.utils import (
-    get_mesh_axis_size,
-    register_dataclass,
-    scan_with_progress,
-)
+from scaling_pqn.utils import get_mesh_axis_size, register_dataclass, scan_with_progress
 
 logger = logging.getLogger(__name__)
 
@@ -566,7 +561,7 @@ class Baseline:
         self,
         train_state: CustomTrainState,
         rng: chex.PRNGKey,
-    ):
+    ) -> dict[str, jax.Array]:
         # IDEA: Could maybe reuse the `collect_transitions` function, dropping some output arguments that aren't used?
         # - Would the jax.jit compiler be smart enough not to compute intermediate values things that aren't used?
         # jax.debug.print("get_test_metrics with rng {}", rng)
@@ -620,6 +615,8 @@ class Baseline:
             lambda x: jnp.mean(x, where=infos["returned_episode"]),
             infos,
         )
+        if get_mesh_axis_size("batch"):
+            done_infos = jax.lax.pmean(done_infos, axis_name="batch")
         return done_infos
 
     # todo: understand why this is a different function (does basically the same as step_env but with epsilon=0, no?)
@@ -703,7 +700,7 @@ class Baseline:
             env_params=self.train_env_params,
         )
         # TODO: Why not reuse the `_step_env` function instead?
-        network = self.network
+        _network = self.network
         config = self.config
         env = self.train_env
         env_params = self.train_env_params
@@ -846,6 +843,8 @@ class Baseline:
             infos,
         )
         train_metrics.update(done_infos)
+        if get_mesh_axis_size("batch"):
+            train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
         # TODO: Re-add this outside `update_step` (in a sharded, smart way).
         # if config.TEST_DURING_TRAINING:
         #     rng, _rng = jax.random.split(rng)
@@ -940,12 +939,9 @@ class Baseline:
         batch_stats = updates["batch_stats"]
 
         # if get_mesh_axis_size("batch"):  # Using data parallelism
-        if get_mesh_axis_size("batch"):
-            # todo: would be nice to always be able to do this, but unfortunately
-            # if we're not in a shard-map context this mean errors out because there is no 'batch' axis.
-            grads = jax.lax.pmean(grads, axis_name="batch")
-            # todo: what to do about the batch statistics though? Is averaging them ok?
-            batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
+        #     # todo: what to do about the batch statistics though? Is averaging them ok?
+        #     grads = jax.lax.pmean(grads, axis_name="batch")
+        #     batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
 
         train_state = train_state.apply_gradients(grads=grads)
         train_state = dataclasses.replace(
@@ -975,7 +971,7 @@ class Baseline:
             train=True,
             mutable=["batch_stats"],
         )  # (num_steps, batch_size, num_actions)
-
+        assert isinstance(q_vals, jax.Array)
         # lambda returns are computed using NUM_STEPS as the horizon, and optimizing from t=0 to NUM_STEPS-1
         target_q_vals = jax.lax.stop_gradient(q_vals)
         last_q = target_q_vals[-1].max(axis=-1)
@@ -994,6 +990,9 @@ class Baseline:
         chosen_action_qvals = chosen_action_qvals[:-1].reshape(-1)  # (num_steps-1*batch_size,)
 
         loss = 0.5 * jnp.square(chosen_action_qvals - target).mean()
+        if get_mesh_axis_size("batch"):
+            loss = jax.lax.pmean(loss, axis_name="batch")
+            updates = jax.lax.pmean(updates, axis_name="batch")
 
         return loss, (updates, chosen_action_qvals)
 
@@ -1038,15 +1037,18 @@ class Baseline:
         epsilon: float | jax.Array,
         env: BatchEnvWrapper | None = None,
         env_params: EnvParams | None = None,
+        reward_scale: float | None = None,
     ):
         if env is None:
             env = self.train_env
         if env_params is None:
             env_params = self.train_env_params
+        if reward_scale is None:
+            reward_scale = self.config.REW_SCALE
         # env = env or self.train_env
         # env_params = env_params or self.train_env_params
 
-        config = self.config
+        _config = self.config
         expl_state, rng = carry
         # hs = expl_state.hs
         last_obs = expl_state.obs
@@ -1088,8 +1090,10 @@ class Baseline:
         )
         # a key for sampling random actions and one for picking
         rng_act, rng_epsilon = jax.random.split(rng_a)
-
-        random_actions = env.action_space(env_params).sample(rng_act)
+        action_space = env.action_space(env_params)
+        if isinstance(action_space, gymnax.environments.spaces.Discrete):
+            action_space.dtype = jnp.int32
+        random_actions = action_space.sample(rng_act)
         new_action = jnp.where(
             jax.random.uniform(rng_epsilon, (num_envs,)) < epsilon,
             random_actions,
@@ -1104,7 +1108,7 @@ class Baseline:
         transition = Transition(
             obs=last_obs,
             action=new_action,
-            reward=config.REW_SCALE * reward,
+            reward=reward_scale * reward,
             done=new_done,
             last_done=last_done,
             last_action=last_action,
@@ -1224,7 +1228,11 @@ class Baseline:
         # env_params = self.base_test_env_params
 
         fewer_envs_config = dataclasses.replace(
-            self.config, NUM_ENVS=num_envs, TEST_NUM_ENVS=num_envs
+            self.config,
+            NUM_ENVS=num_envs,
+            NUM_STEPS=num_steps,
+            TEST_NUM_ENVS=num_envs,
+            TEST_NUM_STEPS=num_steps,
         )
         vec_env, vec_env_params = self.wrap_env(
             env=env, env_params=env_params, train=use_train_wrappers, config=fewer_envs_config
@@ -1233,11 +1241,13 @@ class Baseline:
         # IDEA: Could also start from some existing exploration state (or a slice of it)
         # if we wanted to reuse this function elsewhere?
         # expl_state = runner_state.expl_state
+        # train_state = runner_state.train_state
         # expl_state = jax.tree.map(lambda v: v[:num_envs], runner_state.expl_state)
 
         expl_state = ExplorationState.init(
             env_key=rng, env=vec_env, env_params=vec_env_params, network=self.network
         )
+        self = dataclasses.replace(self, config=fewer_envs_config)
 
         def _step_env_and_keep_env_state(
             expl_state_and_rng: tuple[ExplorationState, chex.PRNGKey],
@@ -1254,6 +1264,14 @@ class Baseline:
             # Add the environment state as an output.
             return (expl_state, rng), (transition, info, expl_state.env_state)
 
+        # TODO: Scan carry input and output got mismatched replication types [None, None, None, None, None, None, None] and [{'batch'}, None, None, None, None, None, None].
+        # if (mesh := get_abstract_mesh()) and get_mesh_axis_size("batch"):
+        #     # ValueError: The spec of NamedSharding passed to with_sharding_constraint can only refer to Auto axes of the mesh. Got spec=PartitionSpec('batch',) and mesh=AbstractMesh('batch': 2, axis_types=(Manual,))
+        #     expl_state = jax.lax.with_sharding_constraint(
+        #         expl_state,
+        #         shardings=jax.NamedSharding(mesh, jax.sharding.PartitionSpec("batch")),
+        #         # *(None for _ in expl_state),
+        #     )
         (_expl_state, _rng), (transitions, infos, env_states) = jax.lax.scan(
             lambda expl_state_and_rng, _unused_step_index: _step_env_and_keep_env_state(
                 expl_state_and_rng,

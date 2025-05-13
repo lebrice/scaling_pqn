@@ -1,2 +1,1 @@
-# todo: this returns a tuple of (env, env_params).
 _target_: gymnax.environments.classic_control.cartpole.CartPole

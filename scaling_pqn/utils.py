@@ -9,6 +9,9 @@ from typing import Any, overload
 import chex
 import hydra
 import jax
+import jax.core
+import jax.experimental
+import optree
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import AbstractMesh, Mesh, get_abstract_mesh
 from jax_tqdm import scan_tqdm
@@ -29,9 +32,7 @@ def vmap_positionals[**P, OutT](
     axis_size: int | None = None,
     spmd_axis_name: AxisName | tuple[AxisName, ...] | None = None,
 ):
-    """
-    vmap the function only along the positional arguments.
-    """
+    """Vmap the function only along the positional arguments."""
 
     def _wrapper(*args: P.args, **kwargs: P.kwargs) -> OutT:
         return jax.vmap(
@@ -282,3 +283,21 @@ def instantiate_values(config_dict: DictConfig | dict | None) -> list[Any] | Non
 
     assert isinstance(objects_dict, dict | DictConfig)
     return [v for v in objects_dict.values() if v is not None]
+
+
+class Proxy:
+    """IDEA: A proxy that calls methods as callbacks under jax.jit."""
+
+    def __init__(self, obj: Any):
+        self._obj = obj
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._obj, name)
+        if not callable(attribute):
+            return attribute
+
+        def _wrapper(*args, **kwargs):
+            if optree.tree_any(lambda v: isinstance(v, jax.core.Tracer), (args, kwargs)):
+                return jax.experimental.io_callback(attribute, args, kwargs)
+
+        return _wrapper

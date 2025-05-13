@@ -4,7 +4,6 @@ import dataclasses
 import functools
 import logging
 import typing
-from ast import TypeVar
 from functools import partial
 from typing import Any, Generic
 
@@ -274,7 +273,7 @@ class OptimisticResetVecEnvWrapper(BatchEnvWrapper[TEnvState, TEnvParams]):
 
     def __init__(
         self,
-        env: CraftaxSymbolicEnvNoAutoReset | LogWrapper,
+        env: LogWrapper,
         num_envs: int,
         reset_ratio: int,
     ):
@@ -365,10 +364,10 @@ class WrappedEnvState(Generic[TEnvState]):
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class LogEnvState(WrappedEnvState[TEnvState]):
     env_state: TEnvState
-    episode_returns: float
-    episode_lengths: int
-    returned_episode_returns: float
-    returned_episode_lengths: int
+    episode_returns: float | jax.Array
+    episode_lengths: int | jax.Array
+    returned_episode_returns: float | jax.Array
+    returned_episode_lengths: int | jax.Array
     # TODO: There's already a `time` field in the EnvState from gymnax, do we need this?
     # (in other words, does Craftax EnvState inherit from gymnax EnvState?)
     timestep: int
@@ -406,16 +405,26 @@ class LogWrapper(Wrapper):
         params: EnvParams | None = None,
     ):
         obs, env_state, reward, done, info = self.env.step(key, state.env_state, action, params)
+        assert isinstance(state, LogEnvState)
+        assert isinstance(done, jax.Array)
+        assert isinstance(reward, jax.Array)
         new_episode_return = state.episode_returns + reward
         new_episode_length = state.episode_lengths + 1
         state = LogEnvState(
             env_state=env_state,
-            episode_returns=new_episode_return * (1 - done),
-            episode_lengths=new_episode_length * (1 - done),
-            returned_episode_returns=state.returned_episode_returns * (1 - done)
-            + new_episode_return * done,
-            returned_episode_lengths=state.returned_episode_lengths * (1 - done)
-            + new_episode_length * done,
+            episode_returns=jnp.where(
+                done, jnp.zeros_like(state.episode_returns), new_episode_return
+            ),
+            episode_lengths=jnp.where(
+                done, jnp.zeros_like(state.episode_lengths), new_episode_length
+            ),
+            returned_episode_returns=jnp.where(
+                done, new_episode_return, state.returned_episode_returns
+            ),
+            returned_episode_lengths=jnp.where(
+                done, new_episode_length, state.returned_episode_lengths
+            ),
+            # IDEA: maybe do the psum(axis_name="batch") over timesteps here?
             timestep=state.timestep + 1,
         )
         info["returned_episode_returns"] = state.returned_episode_returns

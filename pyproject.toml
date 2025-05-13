@@ -20,7 +20,7 @@ dependencies = [
     "safetensors>=0.5.3",
     "typeguard==4.1.5",
     "wandb>=0.19.10",
-    "xtils>=0.1.0",
+    "xtils[jitpp,jdbpp]>=0.1.0",
     "jax[cuda12]>=0.5.3",
     "purejaxql",
 ]

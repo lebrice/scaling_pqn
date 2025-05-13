@@ -16,9 +16,7 @@ from flax.training.train_state import TrainState
 from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment
 
-from scaling_pqn.craftax_wrappers import (
-    BatchEnvWrapper,
-)
+from scaling_pqn.craftax_wrappers import BatchEnvWrapper
 from scaling_pqn.networks.layers import BatchRenorm
 from scaling_pqn.utils import register_dataclass
 
@@ -192,6 +190,7 @@ class RNNQNetwork(nn.Module):
         action_space = env.action_space(env_params)
         assert isinstance(action_space, gymnax.environments.spaces.Discrete), action_space
         assert action_space.shape == (num_envs,)
+        action_space.dtype = jnp.int32  # to avoid UserWarning.
         action = action_space.sample(rng)
 
         return RnnNetworkOutput(
