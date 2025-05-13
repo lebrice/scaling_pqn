@@ -22,9 +22,10 @@ import rich.logging
 import wandb
 from xtils.jitpp import Static
 
-from scaling_pqn.main import SLURM_ENV
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import register_dataclass
+
+SLURM_ENV = SlurmDistributedEnv.current()
 
 logger = getLogger(__name__)
 # class WandbLoggingProcess(Process):

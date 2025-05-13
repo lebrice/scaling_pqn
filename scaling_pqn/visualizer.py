@@ -13,8 +13,6 @@ from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment, TEnvParams, TEnvState
 from gymnax.visualize.vis_gym import render_env
 from gymnax.visualize.visualizer import Visualizer as GymnaxVisualizer
-from matplotlib import animation
-from matplotlib import pyplot as plt
 
 from scaling_pqn.craftax_wrappers import Wrapper
 
@@ -47,12 +45,15 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
         self.interval = intervals.get(self.env.name, int(1000 / 24))  # 24 fps by default?
         self.prerendered_frames: jax.Array | None = frames
 
-        import craftax.craftax.envs.craftax_symbolic_env
+        # if isinstance(self.state_seq, craftax.craftax.envs.craftax_symbolic_env.EnvState):
+        if self.env.name in ["Craftax-Symbolic-v1", "Craftax-Symbolic-NoAutoReset-v1"]:
+            from craftax.craftax.envs.craftax_symbolic_env import (
+                CraftaxSymbolicEnv,
+                CraftaxSymbolicEnvNoAutoReset,
+            )
 
-        render_env.register(CraftaxSymbolicEnv, _render_craftax_handler)  # type: ignore
-        render_env.register(CraftaxSymbolicEnvNoAutoReset, _render_craftax_handler)  # type: ignore
-
-        if isinstance(self.state_seq, craftax.craftax.envs.craftax_symbolic_env.EnvState):
+            render_env.register(CraftaxSymbolicEnv, _render_craftax_handler)  # type: ignore
+            render_env.register(CraftaxSymbolicEnvNoAutoReset, _render_craftax_handler)  # type: ignore
             # Can pre-render all the frames at once efficiently with jax.vmap!
             assert isinstance(self.reward_seq, jax.Array)
             if self.reward_seq.ndim == 1:
@@ -90,12 +91,13 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
                     for t in range(self.reward_seq.shape[0])
                 ]
             elif self.reward_seq.ndim == 2:
+                # b t
                 env_index = 0
+                self.reward_seq = self.reward_seq[env_index, :]
                 self.state_seq = [
-                    jax.tree.map(operator.itemgetter((t, env_index)), self.state_seq)
+                    jax.tree.map(operator.itemgetter((env_index, t)), self.state_seq)
                     for t in range(self.reward_seq.shape[0])
                 ]
-                self.reward_seq = self.reward_seq[:, env_index]
             else:
                 raise NotImplementedError(
                     f"Reward sequence should be 1d or 2d, but got shape {self.reward_seq.shape}"
@@ -107,22 +109,6 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
         view: bool = False,
     ):
         return super().animate(save_fname=save_fname, view=view)
-        ani = animation.FuncAnimation(
-            self.fig,
-            self.update,
-            frames=len(self.reward_seq),
-            init_func=self.init,
-            blit=False,
-            interval=self.interval,
-        )
-        # Save the animation to a gif
-        if save_fname is not None:
-            ani.save(save_fname)
-        # Simply view it 3 times
-        if view:
-            plt.show(block=False)
-            plt.pause(3)
-            plt.close()
 
     def init(self):
         if self.env.name in [
@@ -268,7 +254,7 @@ else:
 
 # @render_env.register  # type: ignore
 def _render_craftax_handler(
-    env: "CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset",
+    env: CraftaxSymbolicEnv | CraftaxSymbolicEnvNoAutoReset,
     state: CraftaxEnvState,
     params: CraftaxEnvParams,
 ) -> jax.Array | np.ndarray:

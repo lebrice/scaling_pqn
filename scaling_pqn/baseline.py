@@ -11,6 +11,7 @@ from typing import Any, Self, TypedDict
 
 import chex
 import flax
+import flax.jax_utils
 import flax.linen
 import gymnax
 import gymnax.environments.spaces
@@ -541,7 +542,7 @@ class Baseline:
         )
         # TODO: Trying to set the rng of the RunnerState that is returned to be different for each
         # data-parallel worker
-        new_rng = env_rng_after_exploration
+        # new_rng = env_rng_after_exploration
         # TODO: If we want to be really precise with the number of environment steps used,
         # The number of environment steps taken at this point isn't zero!
         # train_state = dataclasses.replace(
@@ -604,6 +605,7 @@ class Baseline:
                 env=self.test_env,
                 env_params=self.test_env_params,
                 epsilon=config.EPS_TEST,
+                reward_scale=self.config.REW_SCALE,
             ),
             init=(expl_state, rng),
             xs=jnp.arange(config.TEST_NUM_STEPS),
@@ -698,58 +700,8 @@ class Baseline:
             epsilon=1.0,  # random actions
             env=self.train_env,
             env_params=self.train_env_params,
+            reward_scale=self.config.REW_SCALE,
         )
-        # TODO: Why not reuse the `_step_env` function instead?
-        _network = self.network
-        config = self.config
-        env = self.train_env
-        env_params = self.train_env_params
-
-        expl_state, rng = carry
-        # hs = expl_state.hs
-        # last_obs = expl_state.obs
-        # last_done = expl_state.done
-        # last_action = expl_state.action
-        env_state = expl_state.env_state
-
-        new_rng, rng_a, rng_s = jax.random.split(rng, 3)
-        assert isinstance(new_rng, jax.Array)
-        network_action, network_outputs = self.get_action(
-            obs=expl_state.obs,
-            done=expl_state.done,
-            last_action=expl_state.action,
-            last_network_output=expl_state.network_output,
-            train_state=train_state,
-        )
-        _rngs = jax.random.split(rng_a, config.NUM_ENVS)
-
-        # Simplification:
-        # eps = jnp.full(config["NUM_ENVS"], 1.0)  # random actions
-        # new_action = jax.vmap(eps_greedy_exploration)(_rngs, q_vals, eps)
-        action = env.action_space(env_params).sample(rng_a)
-        assert isinstance(action, jax.Array)
-
-        new_obs, new_env_state, reward, new_done, info = env.step(
-            rng_s, env_state, action, env_params
-        )
-        transition = Transition(
-            last_action=expl_state.action,
-            last_done=expl_state.done,
-            obs=expl_state.obs,
-            reward=config.REW_SCALE * reward,
-            action=action,
-            done=new_done,
-            last_hs=network_outputs.hidden,
-            q_vals=network_outputs.q_values,
-        )
-        new_expl_state = ExplorationState(
-            network_output=network_outputs,
-            obs=new_obs,
-            done=new_done,
-            action=action,
-            env_state=new_env_state,
-        )
-        return (new_expl_state, new_rng), transition
 
     # @jit
     def update_step(
@@ -775,13 +727,15 @@ class Baseline:
         expl_state = runner_state.expl_state
         rng = runner_state.rng
 
+        # new_rng is passed as the RNG for the next step.
+        new_rng, rng = jax.random.split(rng)
+
         # SAMPLE PHASE
         # step the env
-        _, _rng = jax.random.split(rng)
         epsilon = self.eps_scheduler(train_state.n_updates)
         epsilon = jnp.asarray(epsilon)
         # TODO: Why is `rng` being overwritten here?
-        (expl_state, rng), (transitions, infos) = jax.lax.scan(
+        (expl_state, _rng), (transitions, infos) = jax.lax.scan(
             lambda expl_state_and_rng, _unused_step_index: self._step_env(
                 expl_state_and_rng,
                 _unused_step_index,
@@ -789,8 +743,9 @@ class Baseline:
                 epsilon=epsilon,
                 env=self.train_env,
                 env_params=self.train_env_params,
+                reward_scale=self.config.REW_SCALE,
             ),
-            init=(expl_state, _rng),
+            init=(expl_state, rng),
             xs=jnp.arange(config.NUM_STEPS),
             length=config.NUM_STEPS,
         )
@@ -798,13 +753,15 @@ class Baseline:
         env_steps_taken = config.NUM_STEPS * config.NUM_ENVS
         if num_dp_devices := get_mesh_axis_size("batch"):
             env_steps_taken *= num_dp_devices
+
         # update timesteps count
         train_state = train_state.replace(timesteps=train_state.timesteps + env_steps_taken)
-
         # insert the new transitions into the memory
-        # There is always a total of config.NUM_ENVS + config.MEMORY_WINDOW transitions in the buffer.
+        # There is always a total of config.NUM_STEPS + config.MEMORY_WINDOW transitions in the buffer.
         memory_transitions = jax.tree.map(
-            lambda memory, current: jnp.concatenate([memory[config.NUM_ENVS :], current], axis=0),
+            lambda memory, current: jnp.concatenate(
+                [memory[-config.MEMORY_WINDOW :], current], axis=0
+            ),
             memory_transitions,
             transitions,
         )
@@ -812,7 +769,6 @@ class Baseline:
         assert config.MEMORY_WINDOW >= 0
 
         # NETWORKS UPDATE
-        rng, _rng = jax.random.split(rng)
         (train_state, rng), (loss, qvals) = jax.lax.scan(
             lambda train_state_and_rng, _epoch_index: self._learn_epoch(
                 train_state_and_rng,
@@ -861,7 +817,7 @@ class Baseline:
             memory_transitions=memory_transitions,
             expl_state=expl_state,
             # test_metrics=test_metrics,
-            rng=rng,
+            rng=new_rng,
         )
 
         return runner_state, train_metrics
@@ -939,9 +895,10 @@ class Baseline:
         batch_stats = updates["batch_stats"]
 
         # if get_mesh_axis_size("batch"):  # Using data parallelism
-        #     # todo: what to do about the batch statistics though? Is averaging them ok?
-        #     grads = jax.lax.pmean(grads, axis_name="batch")
-        #     batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
+        # todo: what to do about the batch statistics though? Is averaging them ok?
+        # grads = jax.lax.pmean(grads, axis_name="batch")
+        # batch_stats = jax.lax.pmean(batch_stats, axis_name="batch")
+        # TODO: this is the same across all devices.
 
         train_state = train_state.apply_gradients(grads=grads)
         train_state = dataclasses.replace(
@@ -1260,6 +1217,7 @@ class Baseline:
                 epsilon=epsilon,
                 env=vec_env,
                 env_params=vec_env_params,
+                reward_scale=self.config.REW_SCALE,
             )
             # Add the environment state as an output.
             return (expl_state, rng), (transition, info, expl_state.env_state)

@@ -28,8 +28,8 @@ LAMBDA: 0.95
 # ENV_KWARGS: {}
 
 # evaluation
-TEST_DURING_TRAINING: True 
+TEST_DURING_TRAINING: True
 TEST_INTERVAL: 0.05 # in terms of total updates
 TEST_NUM_ENVS: 128
-# TEST_NUM_STEPS: 128 # setup automatically with max env timesteps
+TEST_NUM_STEPS: 128 # setup automatically with max env timesteps
 EPS_TEST: 0. # 0 for greedy policy
