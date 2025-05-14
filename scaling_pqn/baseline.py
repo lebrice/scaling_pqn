@@ -519,15 +519,11 @@ class Baseline:
             network=network,
         )
 
-        # step randomly to have the initial memory window
-        # TODO: Issues here with shard_map when `check_rep=True` (or unset):
-        # "Scan carry input and output got mismatched replication types
-        #     [None, None, None, None, None, None, None]
-        # and [{'batch', 'seed'}, None, None, None, None, None, None].
         assert expl_state.network_output.action.shape == (train_env.num_envs,), (
             train_env,
             expl_state.network_output.action.shape,
         )
+        # step randomly to have the initial memory window
 
         # Attempt to get the carry input and output to be replicated the same way, doesn't work!
         # (expl_state, _rng), (_first_memory_transition, _first_infos) = self._step_env(
@@ -539,6 +535,7 @@ class Baseline:
         #     env_params=self.train_env_params,
         #     reward_scale=self.config.REW_SCALE,
         # )
+
         (expl_state, env_rng_after_exploration), (memory_transitions, _infos) = jax.lax.scan(
             lambda expl_state_and_rng, _update_index: self._step_env(
                 expl_state_and_rng,
@@ -549,11 +546,7 @@ class Baseline:
                 env_params=self.train_env_params,
                 reward_scale=self.config.REW_SCALE,
             ),
-            # self._random_step(
-            #     expl_state_and_rng, _update_index, train_state=train_state
-            # ),
             init=(expl_state, initial_buffer_key),
-            # FIXME: Cheating by 1 step here.
             xs=jnp.arange(config.NUM_STEPS + config.MEMORY_WINDOW),
             length=(config.NUM_STEPS + config.MEMORY_WINDOW),
             # desc="Collecting initial random transitions",

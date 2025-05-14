@@ -412,6 +412,7 @@ class LogWrapper(Wrapper):
         new_episode_length = state.episode_lengths + 1
         state = LogEnvState(
             env_state=env_state,
+            # TODO: Seems like using jnp.where might cause weaker types than what was here before?
             episode_returns=jnp.where(
                 done, jnp.zeros_like(state.episode_returns), new_episode_return
             ),
