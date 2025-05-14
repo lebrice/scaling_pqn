@@ -98,17 +98,21 @@ class RNNQNetwork(nn.Module):
         train: bool = False,
     ):
         if self.norm_type == "layer_norm":
-            normalize = lambda x: nn.LayerNorm(dtype=self.dtype)(x)  # noqa
+            normalize = lambda x: nn.LayerNorm(dtype=self.dtype, axis_name="batch")(x)  # noqa
         elif self.norm_type == "batch_norm":
-            normalize = lambda x: BatchRenorm(dtype=self.dtype, use_running_average=not train)(x)  # noqa
+            normalize = lambda x: BatchRenorm(  # noqa
+                dtype=self.dtype, use_running_average=not train, axis_name="batch"
+            )(x)
         else:
             normalize = lambda x: x  # noqa
 
         if self.norm_input:
-            x = BatchRenorm(dtype=self.dtype, use_running_average=not train)(x)
+            x = BatchRenorm(dtype=self.dtype, use_running_average=not train, axis_name="batch")(x)
         else:
             # dummy normalize input in any case for global compatibility
-            x_dummy = BatchRenorm(dtype=self.dtype, use_running_average=not train)(x)  # noqa (actually changes something?)
+            x_dummy = BatchRenorm(  # noqa
+                dtype=self.dtype, use_running_average=not train, axis_name="batch"
+            )(x)  # noqa (actually changes something?)
 
         for _layer_index in range(self.num_layers):
             x = nn.Dense(self.hidden_size, dtype=self.dtype)(x)

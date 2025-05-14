@@ -979,7 +979,8 @@ class Baseline:
         loss = 0.5 * jnp.square(chosen_action_qvals - target).mean()
         if get_mesh_axis_size("batch"):
             loss = jax.lax.pmean(loss, axis_name="batch")
-            updates = jax.lax.pmean(updates, axis_name="batch")
+            # todo: probably not necessary (already passing the `axis_name="batch"` to the BatchNorm layers)
+            # updates = jax.lax.pmean(updates, axis_name="batch")
 
         return loss, (updates, chosen_action_qvals)
 
