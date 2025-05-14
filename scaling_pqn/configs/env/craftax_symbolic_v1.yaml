@@ -4,7 +4,7 @@ env:
   name: Craftax-Symbolic-v1
   auto_reset: ${not:${algo.USE_OPTIMISTIC_RESETS}}
 env_params:
-  _target_: craftax.cratax.craftax_state.EnvParams
+  _target_: craftax.craftax.craftax_state.EnvParams
 test_env:
   _target_: craftax.craftax_env.make_craftax_env_from_name
   name: ${env.name}
