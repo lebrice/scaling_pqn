@@ -5,8 +5,7 @@ from unittest.mock import Mock
 import jax.numpy as jnp
 import pytest
 
-from scaling_pqn.baseline_test import FakeBaseline
-from scaling_pqn.conftest import algo_config, config_name, overrides
+from scaling_pqn.conftest import config_name, overrides
 from scaling_pqn.main import run, wandb_log
 
 # todo: Could perhaps get the overrides to test with from a new pytest command-line option?
@@ -18,8 +17,14 @@ from scaling_pqn.main import run, wandb_log
 
 @pytest.mark.slow
 @pytest.mark.parametrize(config_name.__name__, ["config"], indirect=True)
-@pytest.mark.parametrize(algo_config.__name__, ["fake_baseline"], indirect=True)
-@pytest.mark.parametrize(overrides.__name__, ["algo.TOTAL_TIMESTEPS=1_000_000"], indirect=True)
+# @pytest.mark.parametrize(algo_config.__name__, ["fake_baseline"], indirect=True)
+@pytest.mark.parametrize(
+    overrides.__name__,
+    [
+        "data_parallel_devices=1 NUM_SEEDS=1 algo=gymnax env=cartpole algo.TOTAL_TIMESTEPS=10_000 algo.NUM_ENVS=100 algo.NUM_STEPS=10"
+    ],
+    indirect=True,
+)
 def test_main_loop(config_dict: dict[str, Any]):
     t0 = time.time()
     results = run(config_dict)

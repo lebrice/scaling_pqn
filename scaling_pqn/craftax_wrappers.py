@@ -370,7 +370,7 @@ class LogEnvState(WrappedEnvState[TEnvState]):
     returned_episode_lengths: int | jax.Array
     # TODO: There's already a `time` field in the EnvState from gymnax, do we need this?
     # (in other words, does Craftax EnvState inherit from gymnax EnvState?)
-    timestep: int
+    timestep: int | jax.Array
 
 
 # TODO: Seems like a duplicate of the LogWrapper in gymnax. If there is nothing different, replace it.
@@ -388,11 +388,11 @@ class LogWrapper(Wrapper):
         obs, env_state = self.env.reset(key, params)
         state = LogEnvState(
             env_state=env_state,
-            episode_returns=0.0,
-            episode_lengths=0,
-            returned_episode_returns=0.0,
-            returned_episode_lengths=0,
-            timestep=0,
+            episode_returns=jnp.zeros((), dtype=jnp.float32),
+            episode_lengths=jnp.zeros((), dtype=jnp.int32),
+            returned_episode_returns=jnp.zeros((), dtype=jnp.float32),
+            returned_episode_lengths=jnp.zeros((), dtype=jnp.int32),
+            timestep=jnp.zeros((), dtype=jnp.int32),
         )
         return obs, state
 
@@ -415,16 +415,16 @@ class LogWrapper(Wrapper):
             # TODO: Seems like using jnp.where might cause weaker types than what was here before?
             episode_returns=jnp.where(
                 done, jnp.zeros_like(state.episode_returns), new_episode_return
-            ),
+            ).astype(jnp.float32),
             episode_lengths=jnp.where(
                 done, jnp.zeros_like(state.episode_lengths), new_episode_length
-            ),
+            ).astype(jnp.int32),
             returned_episode_returns=jnp.where(
                 done, new_episode_return, state.returned_episode_returns
-            ),
+            ).astype(jnp.float32),
             returned_episode_lengths=jnp.where(
                 done, new_episode_length, state.returned_episode_lengths
-            ),
+            ).astype(jnp.int32),
             # IDEA: maybe do the psum(axis_name="batch") over timesteps here?
             timestep=state.timestep + 1,
         )
