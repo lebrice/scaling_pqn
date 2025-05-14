@@ -13,6 +13,7 @@ import chex
 import flax
 import flax.jax_utils
 import flax.linen
+import flax.struct
 import gymnax
 import gymnax.environments.spaces
 import hydra
@@ -94,6 +95,8 @@ class CustomTrainState(TrainStateWithBatchStats):
     timesteps: int = 0
     n_updates: int = 0
     grad_steps: int = 0
+    # apply_fn: Callable = flax.struct.field(pytree_node=False, default=None)
+    # tx: optax.GradientTransformation = flax.struct.field(pytree_node=False, default=None)
 
 
 @register_dataclass

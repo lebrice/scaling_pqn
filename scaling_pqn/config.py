@@ -2,21 +2,16 @@ import dataclasses
 import functools
 from typing import Literal
 
-import hydra_zen.typing
 from gymnax import EnvState
 from gymnax.environments.environment import Environment, EnvParams
 from typing_extensions import TypeVar
 from xtils.jitpp import Static
 
 from scaling_pqn.baseline import Baseline
-from scaling_pqn.utils import MappingMixin, register_dataclass
+from scaling_pqn.utils import register_dataclass
 
-# todo: maybe use pydantic?
-# from pydantic import dataclasses
-
-
-type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
-type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
+# type HydraConfigFor[T] = hydra_zen.typing.Builds[type[T]]
+# type HydraPartialConfigFor[T] = hydra_zen.typing.PartialBuilds[type[T]]
 
 Algo = TypeVar("Algo", bound=Baseline, default=Baseline)
 
@@ -24,7 +19,7 @@ Algo = TypeVar("Algo", bound=Baseline, default=Baseline)
 # TODO: this doesn't actually have to be registered or have static annotation, every field will be static.
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class Config[Algo: Baseline](MappingMixin):
+class Config[Algo: Baseline]:
     algo: functools.partial[Algo]
 
     env: Environment[EnvState, EnvParams]

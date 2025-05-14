@@ -2,7 +2,7 @@ import dataclasses
 import functools
 import os
 import typing
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, overload
 
@@ -301,3 +301,23 @@ class Proxy:
                 return jax.experimental.io_callback(attribute, args, kwargs)
 
         return _wrapper
+
+
+def first_val(v: int | jax.Array):
+    if not isinstance(v, jax.Array):
+        return v
+    if v.ndim == 0:
+        return v.item()
+    if mesh := get_abstract_mesh():
+        return (
+            v.flatten()
+            .at[0]
+            .get(out_sharding=jax.NamedSharding(mesh, jax.sharding.PartitionSpec()))  # type: ignore
+            .item()
+        )
+    return v.flatten()[0].item()
+
+
+def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
+    """Add a prefix to all keys in a dictionary."""
+    return {f"{prefix}{k}": v for k, v in d.items()}
