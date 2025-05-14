@@ -102,6 +102,6 @@ def algo(config: Config):
     return algo
 
 
-@pytest.fixture
-def algo_config(algo: Baseline):
-    return algo.config
+# @pytest.fixture
+# def algo_config(algo: Baseline):
+#     return algo.config

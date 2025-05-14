@@ -17,6 +17,8 @@ import einops
 import hydra
 import hydra_zen
 import jax
+import jax.experimental
+import jax.experimental.multihost_utils
 import jax.numpy as jnp
 import numpy as np
 import omegaconf
@@ -154,23 +156,23 @@ def run(config_dict: dict) -> list[Results]:
         config = dataclasses.replace(config, data_parallel_devices=_n_devices)
 
     assert config.NUM_SEEDS >= 1
-    assert 1 <= config.data_parallel_devices <= jax.device_count()
+    assert 1 <= config.data_parallel_devices <= jax.device_count(), config.data_parallel_devices
     assert jax.device_count() % config.data_parallel_devices == 0
 
     algo = config.instantiate_algo()
 
-    if config.NUM_SEEDS == 1:
-        if config.data_parallel_devices == 1:
-            return [single_run(algo, config, config_dict)]
-        return [single_data_parallel_run_shard_map(algo, config, config_dict)]
+    # if config.NUM_SEEDS == 1:
+    #     if config.data_parallel_devices == 1:
+    #         return [single_run(algo, config, config_dict)]
+    #     return [single_data_parallel_run_shard_map(algo, config, config_dict)]
 
-    # Multiple seeds to run.
-    if config.data_parallel_devices == 1:
-        if jax.device_count() == 1:
-            return run_multiple_seeds_vmap(algo, config, config_dict=config_dict)
+    # # Multiple seeds to run.
+    # if config.data_parallel_devices == 1:
+    #     if jax.device_count() == 1:
+    #         return run_multiple_seeds_vmap(algo, config, config_dict=config_dict)
 
-        # Each run fits within one device.
-        return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
+    #     # Each run fits within one device.
+    #     return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
 
     # Each run needs multiple devices.
     return run_multiple_seeds_in_grid_shard_map(algo, config, config_dict=config_dict)
@@ -685,6 +687,8 @@ def run_multiple_seeds_in_grid_shard_map(
         # transitions, env_states, infos = jax.lax.all_gather(
         #     (transitions, env_states, infos), axis_name="batch", axis=1, tiled=True
         # )
+        # TODO: Use this and check_rep=True above!
+        # jax.experimental.multihost_utils.process_allgather
         transitions, env_states, infos = _collect_transitions(rng)
 
         transitions, env_states, infos = jax.tree.map(
@@ -847,7 +851,13 @@ def main_loop[**P](
     logger.debug(
         "test metrics: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, test_metrics))
     )
-    logger.info("Initial test metrics: %s", test_metrics["returned_episode_returns"])
+
+    logger.info(
+        "Initial test metrics: %s",
+        jax.experimental.multihost_utils.process_allgather(
+            test_metrics["returned_episode_returns"]
+        ),
+    )
     wandb_log(wandb_run, add_prefix("test/", test_metrics), step=current_timestep)
 
     def make_and_log_gif(runner_state: RunnerState):
@@ -930,7 +940,11 @@ def main_loop[**P](
                 unstack=False,
             )
             logger.info(
-                "Test metrics at step %s: %s", step, test_metrics["returned_episode_returns"]
+                "Test metrics at step %s: %s",
+                step,
+                jax.experimental.multihost_utils.process_allgather(
+                    test_metrics["returned_episode_returns"]
+                ),
             )
             wandb_log(wandb_run, add_prefix("test/", test_metrics), step=current_timestep)
     make_and_log_gif(runner_state)
