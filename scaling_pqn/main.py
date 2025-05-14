@@ -48,7 +48,7 @@ from scaling_pqn.craftax_wrappers import LogEnvState
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import add_prefix, first_val
 from scaling_pqn.visualizer import Visualizer
-from scaling_pqn.wandb_logging import getitem, map_fn_and_log_to_wandb, wandb_init, wandb_log
+from scaling_pqn.wandb_logging import map_fn_and_log_to_wandb, wandb_init, wandb_log
 
 logger = logging.getLogger(__name__)
 
@@ -444,7 +444,13 @@ def run_multiple_seeds_in_grid_shard_map(
             rng=rngs,
             test_rng=test_rng,
         )
-    return [jax.tree.map(lambda v: getitem(v, i), results) for i in range(config.NUM_SEEDS)]
+        # return [
+        #     jax.tree.map(
+        #         lambda v: jax.experimental.multihost_utils.process_allgather(v)[i], results
+        #     )
+        #     for i in range(config.NUM_SEEDS)
+        # ]
+        return results  # todo: Wrong, but unused atm so it's not a big deal. Avoids gather/etc issues.
 
 
 def main_loop[**P](
