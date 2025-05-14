@@ -5,9 +5,9 @@ import os
 def get_gpus_per_task(tres_per_task: str) -> int:
     """Returns the number of GPUS per task from the SLURM env variables.
 
-    >>> get_gpus_per_task('cpu=12,gres/gpu=1')
+    >>> get_gpus_per_task('cpu:12,gres/gpu:1')
     1
-    >>> get_gpus_per_task('cpu=48,gres/gpu=4')
+    >>> get_gpus_per_task('cpu:48,gres/gpu:4')
     4
     >>> get_gpus_per_task('cpu=48,gres/gpu=h100=2')
     2
@@ -19,7 +19,7 @@ def get_gpus_per_task(tres_per_task: str) -> int:
     # Example: 'cpu=48,gres/gpu=4' --> 4
     # Example: 'cpu=48,gres/gpu=h100:4' --> 4
     for part in tres_per_task.split(","):
-        res_type, _, res_count = part.partition("=")
+        res_type, _, res_count = part.partition(":")
         if res_type == "gres/gpu":
             gpus_per_task = int(res_count.rpartition(":")[-1])
 
@@ -54,10 +54,13 @@ class SlurmDistributedEnv:
     )
     gpus_per_task: int = dataclasses.field(
         default_factory=lambda: (
+            # cpu:48,gres/gpu:4
             get_gpus_per_task(slurm_tres_per_task)
             if (slurm_tres_per_task := os.environ.get("SLURM_TRES_PER_TASK"))
             and "gpu" in slurm_tres_per_task
-            else int(os.environ["SLURM_GPUS_ON_NODE"]) // int(os.environ["SLURM_NTASKS_PER_NODE"])
+            # fixme: might not be completely correct.
+            else int(os.environ["SLURM_GPUS_ON_NODE"])
+            // int(os.environ.get("SLURM_NTASKS_PER_NODE", 1))
         )
     )
     node_index: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NODEID"]))
