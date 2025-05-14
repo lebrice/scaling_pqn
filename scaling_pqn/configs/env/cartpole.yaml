@@ -1,1 +1,8 @@
-_target_: gymnax.environments.classic_control.cartpole.CartPole
+# @package _global_
+env:
+  _target_: gymnax.environments.classic_control.cartpole.CartPole
+env_params:
+  _target_: gymnax.environments.classic_control.cartpole.EnvParams
+  max_steps_in_episode: 500  # v0 had only 200 steps!
+test_env: ${env}
+test_env_params: ${env_params}

@@ -24,11 +24,12 @@ if typing.TYPE_CHECKING:
 else:
     CraftaxSymbolicEnv, CraftaxSymbolicEnvNoAutoReset = Any, Any
 
+
 logger = logging.getLogger(__name__)
-# idea: make this a frozen dataclass.
 EnvType = TypeVar("EnvType", bound=Environment, default=Environment)
 
 
+# TODO: make this a frozen dataclass.
 class Wrapper(Environment[TEnvState, TEnvParams], Generic[TEnvState, TEnvParams, EnvType]):
     """Base class for Gymnax wrappers."""
 
@@ -354,9 +355,12 @@ class OptimisticResetVecEnvWrapper(BatchEnvWrapper[TEnvState, TEnvParams]):
         return obs, state, reward, done, info
 
 
+# (typing bug on flax.struct.dataclass: frozen_default should be True on dataclass_transform wrapper).
+
+
 @jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class WrappedEnvState(Generic[TEnvState]):
+@dataclasses.dataclass(frozen=True, kw_only=True)  # type: ignore
+class WrappedEnvState(EnvState, Generic[TEnvState]):
     env_state: TEnvState
 
 
@@ -373,19 +377,32 @@ class LogEnvState(WrappedEnvState[TEnvState]):
     timestep: int | jax.Array
 
 
-# TODO: Seems like a duplicate of the LogWrapper in gymnax. If there is nothing different, replace it.
-# from gymnax.wrappers import LogWrapper
+# Mostly a duplicate of the LogWrapper in gymnax, except that it has an added "timestep" field?
+# Also, there's something annoying about craftax EnvState not inheriting from gymnax EnvState:
+# It doesn't have a `time` field, and has a `timestep` field that seems to do the same thing. Not sure.
+# from gymnax.wrappers.purerl import LogWrapper
 
 
-class LogWrapper(Wrapper):
+class LogWrapper(
+    Wrapper[
+        LogEnvState[TEnvState],  # type: ignore
+        TEnvParams,
+        Environment[
+            TEnvState,  # type: ignore
+            TEnvParams,
+        ],
+    ]
+):
     """Log the episode returns and lengths."""
 
-    def __init__(self, env):
+    def __init__(self, env: Environment[TEnvState, TEnvParams]):
         super().__init__(env)
 
     @partial(jax.jit, static_argnums=(0, 2))
-    def reset(self, key: chex.PRNGKey, params: EnvParams | None = None):
+    def reset(self, key: chex.PRNGKey, params: TEnvParams | None = None):
         obs, env_state = self.env.reset(key, params)
+        # TODO: Double-check that the Craftax env_state is actually a subclass of EnvState.
+        # assert isinstance(env_state, EnvState)
         state = LogEnvState(
             env_state=env_state,
             episode_returns=jnp.zeros((), dtype=jnp.float32),
@@ -393,6 +410,11 @@ class LogWrapper(Wrapper):
             returned_episode_returns=jnp.zeros((), dtype=jnp.float32),
             returned_episode_lengths=jnp.zeros((), dtype=jnp.int32),
             timestep=jnp.zeros((), dtype=jnp.int32),
+            time=(
+                env_state.time
+                if isinstance(env_state, EnvState)
+                else getattr(env_state, "timestep", 0)
+            ),
         )
         return obs, state
 
@@ -400,16 +422,28 @@ class LogWrapper(Wrapper):
     def step(
         self,
         key: chex.PRNGKey,
-        state: LogEnvState,
+        state: LogEnvState[TEnvState],
         action: int | float,
-        params: EnvParams | None = None,
+        params: TEnvParams | None = None,
     ):
         obs, env_state, reward, done, info = self.env.step(key, state.env_state, action, params)
+        # assert isinstance(env_state, EnvState)  # not true in the case of Craftax!
         assert isinstance(state, LogEnvState)
         assert isinstance(done, jax.Array)
         assert isinstance(reward, jax.Array)
         new_episode_return = state.episode_returns + reward
         new_episode_length = state.episode_lengths + 1
+
+        # state = LogEnvState(
+        #     env_state=env_state,
+        #     episode_returns=new_episode_return * (1 - done),
+        #     episode_lengths=new_episode_length * (1 - done),
+        #     returned_episode_returns=state.returned_episode_returns * (1 - done)
+        #     + new_episode_return * done,
+        #     returned_episode_lengths=state.returned_episode_lengths * (1 - done)
+        #     + new_episode_length * done,
+        #     time=getattr(env_state, "time", getattr(env_state, "timestep")),
+        # )
         state = LogEnvState(
             env_state=env_state,
             # TODO: Seems like using jnp.where might cause weaker types than what was here before?
@@ -425,8 +459,14 @@ class LogWrapper(Wrapper):
             returned_episode_lengths=jnp.where(
                 done, new_episode_length, state.returned_episode_lengths
             ).astype(jnp.int32),
-            # IDEA: maybe do the psum(axis_name="batch") over timesteps here?
+            # IDEA: maybe do a jax.lax.psum(axis_name="batch") over timesteps here somewhere?
+            # Weird duplicated thing here? (time vs timestep?)
             timestep=state.timestep + 1,
+            time=(
+                env_state.time
+                if isinstance(env_state, EnvState)
+                else getattr(env_state, "timestep", 0)
+            ),
         )
         info["returned_episode_returns"] = state.returned_episode_returns
         info["returned_episode_lengths"] = state.returned_episode_lengths

@@ -262,6 +262,7 @@ class Baseline:
     eps_scheduler: Static[optax.Schedule]
     lr: Static[optax.ScalarOrSchedule]
 
+    # TODO: rework this a bit.
     @classmethod
     def from_config(
         cls,
@@ -282,6 +283,8 @@ class Baseline:
         assert isinstance(config, AlgoConfig)
 
         # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY) // (config.NUM_ENVS * config.NUM_STEPS)
+        train_env = cls.wrap_env(env=env, env_params=env_params, train=True, config=config)
+        train_env_params = env_params  # those don't change.
 
         # NOTE: To add or change the wrappers, override this method:
         train_env, train_env_params, wrapped_test_env, wrapped_test_env_params = cls.wrap_envs(
@@ -403,18 +406,18 @@ class Baseline:
         env_params: TEnvParams,
         train: bool,
         config: AlgoConfig,
-    ) -> BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams]:
-        env = LogWrapper(env)
+    ) -> tuple[BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams], TEnvParams]:
+        logenv = LogWrapper(env)
         num_envs = config.NUM_ENVS if train else config.TEST_NUM_ENVS
         if config.USE_OPTIMISTIC_RESETS:
-            env = OptimisticResetVecEnvWrapper(
-                env,
+            vecenv = OptimisticResetVecEnvWrapper(
+                logenv,
                 num_envs=num_envs,
                 reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, num_envs),
             )
         else:
-            env = BatchEnvWrapper(env, num_envs=num_envs)
-        return env
+            vecenv = BatchEnvWrapper(logenv, num_envs=num_envs)
+        return vecenv, env_params
 
     @classmethod
     def make_network(
@@ -1218,10 +1221,9 @@ class Baseline:
             TEST_NUM_ENVS=num_envs,
             TEST_NUM_STEPS=num_steps,
         )
-        vec_env = self.wrap_env(
+        vec_env, vec_env_params = self.wrap_env(
             env=env, env_params=env_params, train=use_train_wrappers, config=fewer_envs_config
         )
-        vec_env_params = env_params
 
         # IDEA: Could also start from some existing exploration state (or a slice of it)
         # if we wanted to reuse this function elsewhere?

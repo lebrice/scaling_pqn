@@ -45,6 +45,9 @@ class Config[Algo: Baseline]:
 
     log_level: Static[int] = 2
 
+    log_interval: Static[float] = 0.01
+    test_interval: Static[float] = 0.05
+
     jit: Static[bool] = False
     """Whether to use JIT compilation for the initial_state and step functions.
 

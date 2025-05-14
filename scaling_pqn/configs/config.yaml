@@ -21,6 +21,9 @@ PROJECT: ""
 
 log_level: 1
 
+log_interval: 0.05
+test_interval: 0.05
+
 hydra:
   run:
     dir: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}

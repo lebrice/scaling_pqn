@@ -94,6 +94,8 @@ def map_fn_and_log_to_wandb[**P](
             logger.debug(
                 "Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step
             )
+            if jax.process_index() != 0:
+                return
             wandb_run.log(metrics, step=step)
             return
         for i, wandb_run in enumerate(wandb_run):
@@ -126,6 +128,8 @@ def wandb_log(
 
     if not isinstance(wandb_run, Sequence):
         # Base case: single run, single metric.
+        if jax.process_index() != 0:
+            return
         logger.debug("Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step)
         wandb_run.log(metrics, step=step)
     else:
@@ -141,5 +145,5 @@ def wandb_log(
 
 def getitem(v, i: int | tuple[int, ...] | slice | jax.Array | np.ndarray):
     if isinstance(v, jax.Array):
-        return v.at[i].get(out_sharding=jax.sharding.PartitionSpec())
+        return v.at[i].get(out_sharding=jax.sharding.PartitionSpec())  # type: ignore
     return v[i]
