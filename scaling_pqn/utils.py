@@ -11,6 +11,7 @@ import hydra
 import jax
 import jax.core
 import jax.experimental
+import jax.experimental.shard_map
 import optree
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import AbstractMesh, Mesh, get_abstract_mesh
@@ -22,6 +23,21 @@ from xtils.jitpp import Static, is_annotated_static
 AxisName = Hashable
 
 SCRATCH = Path(os.environ["SCRATCH"]) if "SCRATCH" in os.environ else None
+
+
+def replicate[T](value: T, in_specs: jax.sharding.PartitionSpec | None = None) -> T:
+    mesh = jax.sharding.get_abstract_mesh()
+    if mesh is None:
+        return value
+    if in_specs is None:
+        in_specs = jax.sharding.PartitionSpec("seed", "batch")
+    return jax.experimental.shard_map.shard_map(
+        lambda x: x,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=jax.sharding.PartitionSpec(),
+        check_rep=False,
+    )(value)
 
 
 def vmap_positionals[**P, OutT](
