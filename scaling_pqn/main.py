@@ -25,6 +25,7 @@ import rich.logging
 import rich.pretty
 import rich.syntax
 import tqdm
+import tqdm.rich
 import wandb
 import yaml
 from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
@@ -105,7 +106,14 @@ def main(dict_config: omegaconf.DictConfig):
         # doesn't quite work in Jax unless this is passed.
         # TODO: Double-check this, actually clarify in which settings this is needed or not.
         _task_gpus = list(range(SLURM_ENV.gpus_per_task))
-        jax.distributed.initialize(local_device_ids=_task_gpus)
+        if "SLURM_TRES_PER_TASK" not in os.environ:
+            # let Jax figure it out.
+            # NOTE Seems fine to use with these flags:
+            # `--ntasks=2 --gpus-per-task=l40s:1 --mem-per-cpu=4G --cpus-per-task=4`
+            jax.distributed.initialize()
+        else:
+            # Perhaps it's only when using --gpus-per-task=4 or with --ntasks-per-node that this becomes useful?
+            jax.distributed.initialize(local_device_ids=_task_gpus)
 
     setup_logging(jax.process_index(), jax.process_count(), log_level)
     logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
@@ -547,7 +555,7 @@ def main_loop[**P](
     train_metrics = None
     make_and_log_gif(runner_state)
 
-    for step in tqdm.tqdm(
+    for step in tqdm.rich.tqdm(
         range(current_iteration, total_iterations),
         initial=current_iteration,
         total=total_iterations,
@@ -658,7 +666,7 @@ def log_gif(
         gif_path.parent.mkdir(exist_ok=True, parents=True)
         # TODO: Might not be necessary to call the animation functions on every worker?
         with contextlib.redirect_stderr(None):  # silence "missing ffmpeg, using imageio" warning
-            vis.animate(save_fname=str(gif_path) if jax.process_index() == 0 else None)
+            vis.animate(save_fname=str(gif_path))
         plt.close(vis.fig)
         if jax.process_index() == 0:
             logger.info("Saving gif to %s", gif_path)
@@ -686,6 +694,7 @@ def log_gif(
 
 
 def setup_logging(local_rank: int, num_processes: int, verbose: int):
+    # TODO: Widen the log width when running in an sbatch script.
     logging.basicConfig(
         level=logging.WARNING,
         # Add the [{local_rank}/{num_processes}] prefix to log messages

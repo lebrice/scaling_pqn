@@ -11,6 +11,8 @@ from logging import getLogger
 from typing import Any, Concatenate
 
 import jax
+import jax.experimental
+import jax.experimental.multihost_utils
 import numpy as np
 import wandb
 from wandb.sdk.wandb_run import Run
@@ -94,18 +96,14 @@ def map_fn_and_log_to_wandb[**P](
             logger.debug(
                 "Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step
             )
-            if jax.process_index() != 0:
-                return
+            # if jax.process_index() != 0:
+            #     return
             wandb_run.log(metrics, step=step)
             return
         for i, wandb_run in enumerate(wandb_run):
             # operator.itemgetter(i)
-            args_i = jax.tree.map(
-                lambda v: v.at[i].get(out_sharding=jax.sharding.PartitionSpec()), args
-            )
-            kwargs_i = jax.tree.map(
-                lambda v: v.at[i].get(out_sharding=jax.sharding.PartitionSpec()), kwargs
-            )
+            args_i = jax.tree.map(lambda v: getitem(v, i), args)
+            kwargs_i = jax.tree.map(lambda v: getitem(v, i), kwargs)
             # Recurse
             log_fn(wandb_run, grid_pos + (i,), fn, *args_i, **kwargs_i)
 
@@ -128,8 +126,8 @@ def wandb_log(
 
     if not isinstance(wandb_run, Sequence):
         # Base case: single run, single metric.
-        if jax.process_index() != 0:
-            return
+        # if jax.process_index() != 0:
+        #     return
         logger.debug("Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step)
         wandb_run.log(metrics, step=step)
     else:
@@ -145,5 +143,9 @@ def wandb_log(
 
 def getitem(v, i: int | tuple[int, ...] | slice | jax.Array | np.ndarray):
     if isinstance(v, jax.Array):
+        # NotImplementedError: dynamic_slice on sharded dims where out dim (1) is not
+        # divisible by mesh axes (2) with spec (seed) is not implemented.
+        # No idea if this will work :(
         return v.at[i].get(out_sharding=jax.sharding.PartitionSpec())  # type: ignore
+        # return jax.experimental.multihost_utils.process_allgather(v)[i]
     return v[i]

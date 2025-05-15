@@ -59,8 +59,10 @@ class SlurmDistributedEnv:
             if (slurm_tres_per_task := os.environ.get("SLURM_TRES_PER_TASK"))
             and "gpu" in slurm_tres_per_task
             # fixme: might not be completely correct.
-            else int(os.environ["SLURM_GPUS_ON_NODE"])
-            // int(os.environ.get("SLURM_NTASKS_PER_NODE", 1))
+            else (
+                int(os.environ["SLURM_GPUS_ON_NODE"])
+                // int(os.environ.get("SLURM_TASKS_PER_NODE", "1").partition("(")[0])
+            )
         )
     )
     node_index: int = dataclasses.field(default_factory=lambda: int(os.environ["SLURM_NODEID"]))
