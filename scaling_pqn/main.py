@@ -501,18 +501,25 @@ def main_loop[**P](
     remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
     logger.info(f"Total number of iterations left to do: {remaining_iterations}")
 
-    # TODO: Use CLU perhaps?
-    log_interval = math.ceil(config.log_interval * remaining_iterations)
-    test_interval = math.ceil(config.test_interval * remaining_iterations)
-    if log_interval > remaining_iterations:
-        # turn off logging?
-        pass
-    logger.info(
-        f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
-    )
-    logger.info(
-        f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
-    )
+    # TODO: Use CLU perhaps in this (normal, non-jitted) loop?
+    if config.log_interval == 0:
+        # Turn off logging entirely
+        log_interval = remaining_iterations
+    else:
+        assert 0 <= config.log_interval < 1
+        log_interval = math.ceil(config.log_interval * remaining_iterations)
+        logger.info(
+            f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
+        )
+    if config.test_interval == 0:
+        # Turn off logging entirely
+        test_interval = remaining_iterations
+    else:
+        assert 0 <= config.test_interval < 1
+        test_interval = math.ceil(config.test_interval * remaining_iterations)
+        logger.info(
+            f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
+        )
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     test_metrics = add_prefix("test/", test_metrics)
@@ -577,6 +584,9 @@ def main_loop[**P](
     # tqdm.rich.tqdm_rich
     # todo: Actually try to convert the wandb.log calls into jax callbacks (again), might enable
     # more overlap between training and logging
+    # import rich.progress
+    # import tqdm.rich
+
     for step in tqdm.tqdm(
         range(current_iteration, total_iterations),
         initial=current_iteration,
@@ -589,6 +599,21 @@ def main_loop[**P](
             if config.NUM_SEEDS == 1
             else f"Training ({config.NUM_SEEDS} seeds in parallel)"
         ),
+        # progress=(
+        #     "[progress.description]{task.description}"
+        #     "[progress.percentage]{task.percentage:>4.0f}%",
+        #     rich.progress.BarColumn(bar_width=None),
+        #     tqdm.rich.FractionColumn(unit_scale=steps_per_iter, unit_divisor=1000),
+        #     "[",
+        #     rich.progress.TimeElapsedColumn(),
+        #     "<",
+        #     rich.progress.TimeRemainingColumn(),
+        #     ",",
+        #     tqdm.rich.RateColumn(
+        #         unit="Environment steps", unit_scale=steps_per_iter, unit_divisor=1000
+        #     ),
+        #     "]",
+        # ),
     ):
         start = time.time()
         runner_state, train_metrics = time_fn(update_step, f"Step {step}")(
