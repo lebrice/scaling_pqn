@@ -554,8 +554,10 @@ def main_loop[**P](
 
     train_metrics = None
     make_and_log_gif(runner_state)
-
-    for step in tqdm.rich.tqdm(
+    # todo: Would be nicer to use a rich progress bar, but the env steps per second aren't
+    # displayed properly.
+    # tqdm.rich.tqdm_rich
+    for step in tqdm.tqdm(
         range(current_iteration, total_iterations),
         initial=current_iteration,
         total=total_iterations,
@@ -688,20 +690,29 @@ def log_gif(
         wandb_run,
         current_timestep,
         make_gif,
-        env_states=env_states,
-        rewards=rewards,
+        # BUG: can't convert jax.PRNGKey to numpy array. (only on Craftax apparently).
+        env_states=jax.device_put(env_states, PartitionSpec()),
+        rewards=jax.experimental.multihost_utils.process_allgather(rewards),
     )
 
 
 def setup_logging(local_rank: int, num_processes: int, verbose: int):
-    # TODO: Widen the log width when running in an sbatch script.
+    # Widen the log width when running in an sbatch script.
+    if not sys.stdout.isatty():
+        console = rich.console.Console(width=140)
+    else:
+        console = None
     logging.basicConfig(
         level=logging.WARNING,
         # Add the [{local_rank}/{num_processes}] prefix to log messages
         format=(
             (f"[{local_rank + 1}/{num_processes}] " if num_processes > 1 else "") + "%(message)s"
         ),
-        handlers=[rich.logging.RichHandler(show_time=False, rich_tracebacks=True, markup=True)],
+        handlers=[
+            rich.logging.RichHandler(
+                console=console, show_time=console is not None, rich_tracebacks=True, markup=True
+            )
+        ],
         force=True,
     )
     if verbose == 0:

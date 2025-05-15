@@ -96,8 +96,6 @@ def map_fn_and_log_to_wandb[**P](
             logger.debug(
                 "Logging to wandb run %s: metrics=%s step=%s", wandb_run.name, metrics, step
             )
-            # if jax.process_index() != 0:
-            #     return
             wandb_run.log(metrics, step=step)
             return
         for i, wandb_run in enumerate(wandb_run):
