@@ -25,16 +25,14 @@ AxisName = Hashable
 SCRATCH = Path(os.environ["SCRATCH"]) if "SCRATCH" in os.environ else None
 
 
-def replicate[T](value: T, in_specs: jax.sharding.PartitionSpec | None = None) -> T:
+def replicate[T](value: T) -> T:
     mesh = jax.sharding.get_abstract_mesh()
     if mesh is None:
         return value
-    if in_specs is None:
-        in_specs = jax.sharding.PartitionSpec("seed", "batch")
     return jax.experimental.shard_map.shard_map(
-        lambda x: x,
+        lambda x: jax.lax.all_gather(x, axis_name="seed", tiled=True),
         mesh=mesh,
-        in_specs=in_specs,
+        in_specs=jax.sharding.PartitionSpec("seed"),
         out_specs=jax.sharding.PartitionSpec(),
         check_rep=False,
     )(value)

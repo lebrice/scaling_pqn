@@ -531,7 +531,7 @@ def main_loop[**P](
 
     wandb_log(
         wandb_run,
-        replicate(test_metrics, in_specs=PartitionSpec("seed")),
+        replicate(test_metrics),
         # shard_map(
         #     lambda v: jax.lax.all_gather(v, axis_name="seed", tiled=True),
         #     mesh=mesh,
@@ -561,8 +561,8 @@ def main_loop[**P](
         log_gif(
             algo.env,
             algo.env_params,
-            env_states=replicate(env_states, in_specs=PartitionSpec("seed")),
-            rewards=replicate(transitions.reward, in_specs=PartitionSpec("seed")),
+            env_states=replicate(env_states),
+            rewards=replicate(transitions.reward),
             wandb_run=wandb_run,
             runner_state=runner_state,
             current_timestep=runner_state.train_state.timesteps,
@@ -572,165 +572,76 @@ def main_loop[**P](
     train_metrics = None
     make_and_log_gif(runner_state)
 
-    def normal_loop(runner_state: RunnerState, test_metrics: dict[str, jax.Array]):
-        # todo: Would be nicer to use a rich progress bar, but the env steps per second aren't
-        # displayed properly.
-        # tqdm.rich.tqdm_rich
-        # todo: Actually try to convert the wandb.log calls into jax callbacks (again), might enable
-        # more overlap between training and logging
-        for step in tqdm.tqdm(
-            range(current_iteration, total_iterations),
-            initial=current_iteration,
-            total=total_iterations,
-            disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-            unit_scale=steps_per_iter,
-            unit="Environment steps",
-            desc=(
-                "Training..."
-                if config.NUM_SEEDS == 1
-                else f"Training ({config.NUM_SEEDS} seeds in parallel)"
-            ),
-        ):
-            start = time.time()
-            runner_state, train_metrics = time_fn(update_step, f"Step {step}")(
-                runner_state, jnp.asarray(step)
-            )
-            train_metrics = add_prefix("train/", train_metrics)
-            runner_state = jax.block_until_ready(runner_state)
-            assert isinstance(runner_state, RunnerState)
-            dt = time.time() - start
-            current_timestep = first_val(runner_state.train_state.timesteps)
+    # todo: Would be nicer to use a rich progress bar, but the env steps per second aren't
+    # displayed properly.
+    # tqdm.rich.tqdm_rich
+    # todo: Actually try to convert the wandb.log calls into jax callbacks (again), might enable
+    # more overlap between training and logging
+    for step in tqdm.tqdm(
+        range(current_iteration, total_iterations),
+        initial=current_iteration,
+        total=total_iterations,
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=steps_per_iter,
+        unit="Environment steps",
+        desc=(
+            "Training..."
+            if config.NUM_SEEDS == 1
+            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
+        ),
+    ):
+        start = time.time()
+        runner_state, train_metrics = time_fn(update_step, f"Step {step}")(
+            runner_state, jnp.asarray(step)
+        )
+        train_metrics = add_prefix("train/", train_metrics)
+        runner_state = jax.block_until_ready(runner_state)
+        assert isinstance(runner_state, RunnerState)
+        dt = time.time() - start
+        current_timestep = first_val(runner_state.train_state.timesteps)
+        wandb_log(
+            wandb_run,
+            {"train/steps_per_second": steps_per_iter / dt},
+            step=current_timestep,
+            unstack=False,
+        )
+        assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
+
+        if step % log_interval == 0:
             wandb_log(
                 wandb_run,
-                {"train/steps_per_second": steps_per_iter / dt},
+                replicate(train_metrics),
+                step=current_timestep,
+            )
+
+        if step % test_interval == 0:
+            start = time.time()
+            test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+            test_metrics = add_prefix("test/", test_metrics)
+            test_metrics = jax.block_until_ready(test_metrics)
+            dt = time.time() - start
+            test_steps = (
+                algo.config.TEST_NUM_ENVS
+                * algo.config.TEST_NUM_STEPS
+                * config.data_parallel_devices
+            )
+            wandb_log(
+                wandb_run,
+                {"test/steps_per_second": test_steps / dt},
                 step=current_timestep,
                 unstack=False,
             )
-            assert isinstance(runner_state, RunnerState)  # jax.pmap doesn't preserve types :(
-
-            if step % log_interval == 0:
-                wandb_log(
-                    wandb_run,
-                    replicate(train_metrics, in_specs=PartitionSpec("seed")),
-                    step=current_timestep,
-                )
-
-            if step % test_interval == 0:
-                start = time.time()
-                test_metrics = get_test_metrics(runner_state.train_state, test_rng)
-                test_metrics = add_prefix("test/", test_metrics)
-                test_metrics = jax.block_until_ready(test_metrics)
-                dt = time.time() - start
-                test_steps = (
-                    algo.config.TEST_NUM_ENVS
-                    * algo.config.TEST_NUM_STEPS
-                    * config.data_parallel_devices
-                )
-                wandb_log(
-                    wandb_run,
-                    {"test/steps_per_second": test_steps / dt},
-                    step=current_timestep,
-                    unstack=False,
-                )
-                logger.info(
-                    "Test metrics at step %s: %s",
-                    step,
-                    replicate(
-                        test_metrics["test/returned_episode_returns"],
-                        in_specs=PartitionSpec("seed"),
-                    ),
-                )
-                wandb_log(
-                    wandb_run,
-                    replicate(test_metrics, in_specs=PartitionSpec("seed")),
-                    step=current_timestep,
-                )
-        return runner_state, train_metrics, test_metrics
-
-    def jitted_loop(runner_state: RunnerState, test_metrics: dict[str, jax.Array]):
-        pbar = tqdm.tqdm(
-            range(current_iteration, total_iterations),
-            initial=current_iteration,
-            total=total_iterations,
-            disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-            unit_scale=steps_per_iter,
-            unit="Environment steps",
-            desc=(
-                "Training..."
-                if config.NUM_SEEDS == 1
-                else f"Training ({config.NUM_SEEDS} seeds in parallel)"
-            ),
-        )
-
-        def iteration(
-            runner_state_and_metrics: tuple[RunnerState, dict[str, jax.Array]], step: jax.Array
-        ):
-            runner_state, test_metrics = runner_state_and_metrics
-            runner_state, train_metrics = update_step(runner_state, step)
-            train_metrics = add_prefix("train/", train_metrics)
-            assert isinstance(runner_state.train_state.timesteps, jax.Array)
-            # current_timestep = first_val(runner_state.train_state.timesteps)
-            current_timestep = (
-                runner_state.train_state.timesteps.flatten()
-                .at[0]
-                .get(
-                    out_sharding=jax.NamedSharding(
-                        jax.sharding.get_abstract_mesh(), jax.sharding.PartitionSpec()
-                    )
-                )
+            logger.info(
+                "Test metrics at step %s: %s",
+                step,
+                replicate(test_metrics["test/returned_episode_returns"]),
             )
-            jax.experimental.io_callback(pbar.update, ())
-
-            def log_and_return(values, current_timestep):
-                jax.experimental.io_callback(
-                    lambda values, timestep: wandb_log(wandb_run, values, timestep),
-                    (),
-                    replicate(values, in_specs=PartitionSpec("seed")),
-                    step=current_timestep,
-                )
-                return values
-
-            train_metrics = jax.lax.cond(
-                step % log_interval == 0,
-                log_and_return,
-                lambda values, step: values,
-                train_metrics,
-                current_timestep,
+            wandb_log(
+                wandb_run,
+                replicate(test_metrics),
+                step=current_timestep,
             )
 
-            test_metrics = jax.lax.cond(
-                step % test_interval == 0,
-                lambda _train_state, test_metrics, step: log_and_return(
-                    add_prefix("test/", get_test_metrics(_train_state, test_rng)), step
-                ),
-                lambda _train_state, test_metrics, step: test_metrics,
-                runner_state.train_state,
-                test_metrics,
-                current_timestep,
-            )
-            return (runner_state, test_metrics), train_metrics
-
-        (runner_state, final_test_metrics), all_train_metrics = jax.lax.scan(
-            jax.jit(iteration),
-            init=(runner_state, test_metrics),
-            xs=jnp.arange(current_iteration, total_iterations),
-            length=(total_iterations - current_iteration),
-            # initial=current_iteration,
-            # total=total_iterations,
-            # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
-            # unit_scale=steps_per_iter,
-            # unit="Environment steps",
-            # desc=(
-            #     "Training..."
-            #     if config.NUM_SEEDS == 1
-            #     else f"Training ({config.NUM_SEEDS} seeds in parallel)"
-            # ),
-        )
-        runner_state = jax.block_until_ready(runner_state)
-        pbar.close()
-        return runner_state, all_train_metrics, final_test_metrics
-
-    runner_state, train_metrics, test_metrics = jitted_loop(runner_state, test_metrics)
     # runner_state, train_metrics, test_metrics = normal_loop(runner_state, test_metrics)
     make_and_log_gif(runner_state)
     assert train_metrics is not None
@@ -738,11 +649,11 @@ def main_loop[**P](
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.info(
         "Final test metrics: %s",
-        replicate(test_metrics["returned_episode_returns"], in_specs=PartitionSpec("seed")),
+        replicate(test_metrics["returned_episode_returns"]),
     )
     wandb_log(
         wandb_run,
-        replicate(add_prefix("test/", test_metrics), in_specs=PartitionSpec("seed")),
+        replicate(add_prefix("test/", test_metrics)),
         step=current_timestep,
     )
     return Results(
