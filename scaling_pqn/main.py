@@ -536,33 +536,18 @@ def main_loop[**P](
     # todo: check if using check_rep=False within `replicate` is actually Ok. Are the values *actually* replicated correctly?
     # assert False, test_metrics["returned_episode_returns"]
 
-    wandb_log(
-        wandb_run,
-        replicate(test_metrics),
-        # shard_map(
-        #     lambda v: jax.lax.all_gather(v, axis_name="seed", tiled=True),
-        #     mesh=mesh,
-        #     in_specs=PartitionSpec("seed"),
-        #     out_specs=PartitionSpec(),
-        # )(),
-        step=current_timestep,
-    )
+    wandb_log(wandb_run, replicate(test_metrics), step=current_timestep)
 
     def make_and_log_gif(runner_state: RunnerState):
         transitions, env_states, _infos = collect_transitions(
-            runner_state.train_state,  # train_state=
-            test_rng,  # TODO: Issue when running this in a grid with pmap
-            # 0.0,  # epsilon=
-            # env,  # env=
+            runner_state.train_state,
+            test_rng,
             env=algo.base_test_env,
             env_params=algo.base_test_env_params,
             num_steps=algo.config.NUM_STEPS,
             num_envs=max(1, 4 // config.data_parallel_devices),
             epsilon=0.0,
             use_train_wrappers=False,
-            # env_params,  # env_params=
-            # num_steps,  # num_steps=
-            # False,  # train=
         )
         assert isinstance(transitions, Transition)
         log_gif(
