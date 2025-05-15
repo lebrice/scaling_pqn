@@ -643,6 +643,9 @@ def log_gif(
     get_log_dir: Callable[[tuple[int, ...]], Path],
     wandb_log_key: str = "train",
 ):
+    if "Craftax" in env.name:
+        return  # FIXME: Fix errors with rendering craftax envs.
+
     assert isinstance(runner_state.train_state.timesteps, jax.Array)
     # env_states: [num_steps, num_envs, ...]
     current_timestep = int(first_val(current_timestep))
@@ -691,7 +694,7 @@ def log_gif(
         current_timestep,
         make_gif,
         # BUG: can't convert jax.PRNGKey to numpy array. (only on Craftax apparently).
-        env_states=jax.device_put(env_states, PartitionSpec()),
+        env_states=env_states,
         rewards=jax.experimental.multihost_utils.process_allgather(rewards),
     )
 

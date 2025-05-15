@@ -144,6 +144,7 @@ def getitem(v, i: int | tuple[int, ...] | slice | jax.Array | np.ndarray):
         # NotImplementedError: dynamic_slice on sharded dims where out dim (1) is not
         # divisible by mesh axes (2) with spec (seed) is not implemented.
         # No idea if this will work :(
+        return v[i]
         return v.at[i].get(out_sharding=jax.sharding.PartitionSpec())  # type: ignore
         # return jax.experimental.multihost_utils.process_allgather(v)[i]
     return v[i]
