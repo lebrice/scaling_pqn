@@ -1,1 +1,28 @@
 # Scaling Parallel Q-Learning
+
+This repo is meant as a starting point for RL research based off of the PQN algo from the "Simplifying Deep Temporal Difference Learning" paper.
+
+## Context
+
+As part of my work at Mila's IDT team, I use this code to help test out new HPC clusters. Specifically, I use the opportunity of having an entire cluster free to see how far one can scale the PQN algo.
+
+On the TamIA cluster, this was used to train PQN on close to 200 000 Craftax environments in parallel, using 64 H100 gpus (16-nodes x 4 H100 gpus per node). Interestingly, PQN is unable to learn a good policy at that scale using the same hyper-parameters. 
+
+I hope that this can be useful as a starting point for future research.
+
+
+## Ideas / Todos
+
+Here are some potentially interesting research directions or improvements:
+
+- Try using the "Stop Regressing" cross entropy loss instead of MSE for the value network. Maybe that loss also enables training with larger batch sizes for the same network capacity (in addition to training with larger networks)?
+
+- Add a network config group (and refactor code as appropriate) to make it possible to easily try out other networks than the RNN (e.g. a Transformer of some sort). Reuse networks and take inspiration from Rejax.
+
+- PQN original code passes the memory_transitions buffer of length `mem_window + num_steps`, of which only the last `mem_window` are actually used inside the iteration. Fix this bug, and check what the improvement in performance is.
+
+- Add support for other environments, in particular Atari via EnvPool's xla adapter.
+
+- Enable vmapping over other hparams than just the random seed. Take inspiration from Rejax again here.
+
+If any of this sounds interesting to you, feel free to make an issue or reach out via email, Id be happy to help.
