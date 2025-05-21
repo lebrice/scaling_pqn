@@ -34,5 +34,6 @@ Here are some potentially interesting research directions or improvements:
 - Enable vmapping over other hparams than just the random seed. Take inspiration from Rejax again here.
 
 - Implement checkpointing
+- Fix tests, add more of them
 
 If any of this sounds interesting to you, feel free to make an issue or reach out via email, Id be happy to help.
