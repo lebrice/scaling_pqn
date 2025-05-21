@@ -27,7 +27,7 @@ Here are some potentially interesting research directions or improvements:
 
 - Add a network config group (and refactor code a bit as needed) to make it possible to easily try out other networks than the RNN (e.g. a Transformer of some sort). Reuse networks and take inspiration from Rejax.
 
-- The original PQN code passes the memory_transitions buffer of length `mem_window + num_steps`, of which only the last `mem_window` are actually used inside the iteration. Fix this bug, and measure relative performance improvement in steps/sec. 
+- The original PQN code passes the memory_transitions buffer of length `mem_window + num_steps` between each iteration, of which only the last `mem_window` are actually used inside the iteration. Fix this bug, and measure relative performance improvement in steps/sec. 
 
 - Add support for other environments, in particular Atari via EnvPool's xla adapter.
 
