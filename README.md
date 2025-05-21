@@ -2,6 +2,13 @@
 
 This repo is meant as a starting point for RL research based off of the PQN algo from the "Simplifying Deep Temporal Difference Learning" paper.
 
+
+## Features
+
+- clean, flat implementation of PQN (original code is very deeply nested and hard to work with)
+- Extremely efficient, scalable parallel training using `shard_map` (tested with 64 H100 gpus) 
+- Parallel logging of multiple seeds at once to Weights & Biases
+
 ## Context
 
 As part of my work at Mila's IDT team, I use this code to help test out new HPC clusters. Specifically, I use the opportunity of having an entire cluster free to see how far one can scale the PQN algo.
@@ -24,5 +31,7 @@ Here are some potentially interesting research directions or improvements:
 - Add support for other environments, in particular Atari via EnvPool's xla adapter.
 
 - Enable vmapping over other hparams than just the random seed. Take inspiration from Rejax again here.
+
+- Implement checkpointing
 
 If any of this sounds interesting to you, feel free to make an issue or reach out via email, Id be happy to help.
