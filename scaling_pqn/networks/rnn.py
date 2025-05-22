@@ -18,7 +18,7 @@ from gymnax.environments.environment import Environment
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper
 from scaling_pqn.networks.layers import BatchRenorm
-from scaling_pqn.utils import register_dataclass
+from scaling_pqn.utils import get_mesh_axis_size, register_dataclass
 
 
 class TrainStateWithBatchStats(TrainState):
@@ -97,21 +97,24 @@ class RNNQNetwork(nn.Module):
         last_action: jax.Array,
         train: bool = False,
     ):
+        axis_name = "batch" if get_mesh_axis_size("batch") else None
         if self.norm_type == "layer_norm":
-            normalize = lambda x: nn.LayerNorm(dtype=self.dtype, axis_name="batch")(x)  # noqa
+            normalize = lambda x: nn.LayerNorm(dtype=self.dtype, axis_name=axis_name)(x)  # noqa
         elif self.norm_type == "batch_norm":
             normalize = lambda x: BatchRenorm(  # noqa
-                dtype=self.dtype, use_running_average=not train, axis_name="batch"
+                dtype=self.dtype, use_running_average=not train, axis_name=axis_name
             )(x)
         else:
             normalize = lambda x: x  # noqa
 
         if self.norm_input:
-            x = BatchRenorm(dtype=self.dtype, use_running_average=not train, axis_name="batch")(x)
+            x = BatchRenorm(dtype=self.dtype, use_running_average=not train, axis_name=axis_name)(
+                x
+            )
         else:
             # dummy normalize input in any case for global compatibility
             x_dummy = BatchRenorm(  # noqa
-                dtype=self.dtype, use_running_average=not train, axis_name="batch"
+                dtype=self.dtype, use_running_average=not train, axis_name=axis_name
             )(x)  # noqa (actually changes something?)
 
         for _layer_index in range(self.num_layers):

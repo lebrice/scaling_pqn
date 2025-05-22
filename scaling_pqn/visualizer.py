@@ -62,14 +62,17 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
                 self.prerendered_frames = frames
             else:
                 assert self.reward_seq.ndim == 2, self.reward_seq.shape
+                num_envs = self.reward_seq.shape[0]
+                n1, n2 = get_rec_size(num_envs)
+                # FIXME: Debugging the rendering of craftax envs.
+                # assert False, (n1, n2, num_envs, jax.tree.map(jax.typeof, self.state_seq))
+
                 # Render all frames in all envs:
                 # state_seq = jax.tree.map(
                 #     lambda v: einops.rearrange(v, "N, t, ... -> t N ..."), self.state_seq
                 # )
                 frames = jax.vmap(jax.vmap(render_craftax))(self.state_seq)
                 assert isinstance(frames, jax.Array)
-                num_envs = self.reward_seq.shape[0]
-                n1, n2 = get_rec_size(num_envs)
                 # place the frames in a n1xn2 grid
                 frames = einops.rearrange(
                     frames,

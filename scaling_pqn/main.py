@@ -203,6 +203,8 @@ def run(config_dict: dict) -> list[Results]:
     #     return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
 
     # Each run needs multiple devices.
+    # if jax.device_count() == 1 and config.NUM_SEEDS == 1:
+    #     return single_run(algo, config, config_dict)
     return run_multiple_seeds_in_grid_shard_map(algo, config, config_dict=config_dict)
 
 
@@ -312,9 +314,8 @@ def run_multiple_seeds_in_grid_shard_map(
             )
 
         def _collect_transitions(rng: jax.Array):
-            # For each key in `rng`, do jax.fold_in(key, i) for i in range(data_parallel_devices).
-            # Get a 2d grid
             # Get a different seed for each device in the data-parallel axis.
+            # For each key in `rng`, do jax.fold_in(key, i) for i in range(data_parallel_devices).
             rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(
                 rng, jnp.arange(mesh.shape["batch"])
             )

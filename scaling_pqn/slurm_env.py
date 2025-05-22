@@ -76,8 +76,10 @@ class SlurmDistributedEnv:
 
     @classmethod
     def current(cls):
-        # todo: in vscode terminal with `mila code` we only have SLURM_JOB_ID.
-        # Also, in salloc we might not have an explicit "SLURM_NTASKS" set.
+        # Note: in vscode terminal with `mila code` we only have SLURM_JOB_ID.
+        # This way, `current()` only returns an object if this is being properly run
+        # with `srun`.
+        # #BUG? in salloc we might not have an explicit "SLURM_NTASKS" set?
         if "SLURM_JOB_ID" in os.environ and "SLURM_NTASKS" in os.environ:
             return cls()
         return None

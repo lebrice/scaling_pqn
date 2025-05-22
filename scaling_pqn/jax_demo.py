@@ -1,27 +1,15 @@
-import dataclasses
+import logging
 import operator
-import warnings
-from pathlib import Path
 from typing import Any
 
 import chex
-import hydra
-import hydra_zen
 import jax
 import jax.experimental
 import jax.experimental.multihost_utils
 import jax.numpy as jnp
-import omegaconf
-import rich
-import rich.logging
-import rich.pretty
-import rich.syntax
-import yaml
 from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
-from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.experimental.shard_map import shard_map
 from jax.sharding import AxisType, PartitionSpec
-from omegaconf import OmegaConf
 
 from scaling_pqn.baseline import (
     Baseline,
@@ -31,130 +19,10 @@ from scaling_pqn.baseline import (
     Transition,
 )
 from scaling_pqn.config import Config
-from scaling_pqn.main import (
-    SLURM_ENV,
-    logger,
-    main_loop,
-    run_multiple_seeds_in_grid_shard_map,
-    setup_logging,
-    time_fn,
-)
 from scaling_pqn.utils import vmap_positionals
 from scaling_pqn.wandb_logging import wandb_init
 
-auto_schema_plugin.config = auto_schema_plugin.AutoSchemaPluginConfig(
-    add_headers=True,  # temporary workaround for the bad vscode settings.json file location bug.
-    schemas_dir=Path(__file__).parent / "configs" / ".schemas",
-    # quiet=False,
-    verbose=True,
-    disable=True,
-    # repo_root=Path(__file__).parent.parent, # todo: Add this or a param to control the vscode settings.json file location.
-)
-
-
-@hydra.main(version_base=None, config_path="./configs", config_name="config")
-def main(dict_config: omegaconf.DictConfig):
-    # save_path = Path(config["SAVE_PATH"])
-    log_level = int(dict_config["log_level"])
-    if SLURM_ENV and SLURM_ENV.num_tasks > 1:
-        setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
-        # If we didn't use srun and used more than one task per node
-        # (e.g. one task per GPU, we would use this):
-        # task_gpus = list(
-        #     range(
-        #         dist_env.local_rank * dist_env.gpus_per_task,
-        #         (dist_env.local_rank + 1) * dist_env.gpus_per_task,
-        #     )
-        # )
-        # With `srun`, it seems like all tasks see the GPU as having id=0, but the distributed init
-        # doesn't quite work in Jax.
-        _task_gpus = list(range(SLURM_ENV.gpus_per_task))
-        jax.distributed.initialize(local_device_ids=_task_gpus)
-
-    setup_logging(jax.process_index(), jax.process_count(), log_level)
-    logger.info(f"{jax.devices()=}, {jax.local_devices()=}")
-
-    # TODO: This is the config dict that should be logged to wandb.
-    # Need to pass this to the `wandb.init` call(s) somehow.
-    config_dict = OmegaConf.to_container(dict_config, resolve=True)
-    assert isinstance(config_dict, dict)
-
-    if jax.process_index() == 0:
-        if SLURM_ENV:
-            print("Distributed env:")
-            rich.print(rich.syntax.Syntax(yaml.dump(dataclasses.asdict(SLURM_ENV)), lexer="yaml"))
-        print("Config:")
-        rich.print(rich.syntax.Syntax(yaml.dump(config_dict), lexer="yaml"))
-
-    results = time_fn(run)(config_dict)
-
-    jax.distributed.shutdown()
-    # todo: return a metric for HPO plugins to work with? What about when using vmap?
-    return results
-
-
-def run(config_dict: dict) -> list[Results]:
-    print("Starting.")
-    config: Config = hydra_zen.instantiate(config_dict)
-
-    # TODO: Test 512 envs x 2 gpus VS 1024 envs x 1gpu: make sure that it gives the same results.
-    data_parallel_devices = config.data_parallel_devices
-
-    if (
-        config.NUM_SEEDS == 1
-        and (_n_devices := jax.device_count()) > 1
-        and data_parallel_devices <= 1
-    ):
-        warnings.warn(
-            UserWarning(
-                f"NUM_SEEDS is set to 1, and there are {_n_devices} devices available. "
-                f"Turning on data parallelism with {_n_devices} devices.\n"
-                f"Please consider either:\n"
-                f"  1) setting NUM_SEEDS to a multiple of {_n_devices} so that each device\n"
-                f"     is used for at least one run, OR:\n"
-                f"  2) setting `data_parallel_devices` to {_n_devices} to use all devices\n"
-                f"     for a single data-parallel training run."
-            )
-        )
-        # assert False, config.algo
-        algo_config = config_dict["algo"]
-        num_envs: int = algo_config["NUM_ENVS"]
-        test_num_envs: int = algo_config["TEST_NUM_ENVS"]
-        assert num_envs % _n_devices == 0
-        assert test_num_envs % _n_devices == 0
-        config = dataclasses.replace(
-            config,
-            data_parallel_devices=_n_devices,
-            algo=hydra_zen.instantiate(
-                algo_config
-                | dict(
-                    NUM_ENVS=algo_config["NUM_ENVS"] // _n_devices,
-                    TEST_NUM_ENVS=algo_config["TEST_NUM_ENVS"] // _n_devices,
-                ),
-            ),
-        )
-
-    assert config.NUM_SEEDS >= 1
-    assert 1 <= config.data_parallel_devices <= jax.device_count(), config.data_parallel_devices
-    assert jax.device_count() % config.data_parallel_devices == 0
-
-    algo = config.instantiate_algo()
-
-    # if config.NUM_SEEDS == 1:
-    #     if config.data_parallel_devices == 1:
-    #         return [single_run(algo, config, config_dict)]
-    #     return [single_data_parallel_run_shard_map(algo, config, config_dict)]
-
-    # # Multiple seeds to run.
-    # if config.data_parallel_devices == 1:
-    #     if jax.device_count() == 1:
-    #         return run_multiple_seeds_vmap(algo, config, config_dict=config_dict)
-
-    #     # Each run fits within one device.
-    #     return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
-
-    # Each run needs multiple devices.
-    return run_multiple_seeds_in_grid_shard_map(algo, config, config_dict=config_dict)
+logger = logging.getLogger(__name__)
 
 
 def single_run(algo: Baseline, config: Config, config_dict: dict):
@@ -182,6 +50,7 @@ def single_run(algo: Baseline, config: Config, config_dict: dict):
         config=config_dict | {"seed": config.SEED, "test_seed": test_seed},
         mode=config.WANDB_MODE,
     )
+    from scaling_pqn.main import main_loop
 
     # todo: Add checkpointing and resuming from a checkpoint.
     results = main_loop(
@@ -240,6 +109,8 @@ def run_multiple_seeds_vmap(
     rngs = jax.vmap(jax.random.key)(seeds)
     # TODO: Vmap over the test rng as well?
     test_rng = jax.random.key(test_seed)
+
+    from scaling_pqn.main import main_loop
 
     stacked_results = main_loop(
         algo=algo,
@@ -315,6 +186,9 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     ]
     rngs = jax.vmap(jax.vmap(jax.random.key))(seeds)
     test_rng = jax.random.key(test_seed)
+
+    from scaling_pqn.main import main_loop
+
     stacked_results = main_loop(
         algo=algo,
         collect_transitions=collect_transitions,
@@ -512,6 +386,9 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         ),
         mode=config.WANDB_MODE,
     )
+
+    from scaling_pqn.main import main_loop
+
     with jax.sharding.use_mesh(mesh):
         results = main_loop(
             algo=algo,
@@ -525,7 +402,3 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
             test_rng=test_rng,
         )
     return jax.device_put(results, jax.NamedSharding(mesh, PartitionSpec()))
-
-
-if __name__ == "__main__":
-    main()
