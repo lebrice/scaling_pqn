@@ -234,8 +234,8 @@ def run_multiple_seeds_in_grid_shard_map(
             AxisType.Explicit,
         ),  # todo: not 100% what the actual impact this has.
     )
-    jax.sharding.set_mesh(mesh)
-    jax.sharding.use_mesh(mesh).__enter__()
+    # jax.sharding.set_mesh(mesh)
+    # jax.sharding.use_mesh(mesh).__enter__()
 
     logger.info(f"Running {config.NUM_SEEDS} seeds across a device mesh of size {mesh.shape}.")
     # divide the number of environments per device and re-wrap the environments? OR,
@@ -271,52 +271,70 @@ def run_multiple_seeds_in_grid_shard_map(
     # TODO: Vary the test rng as well?
     test_seeds = seeds + 123
     rngs = jax.vmap(jax.random.key)(seeds)
-    test_rng = jax.vmap(jax.random.key)(test_seeds)
+    test_rngs = jax.vmap(jax.random.key)(test_seeds)
 
     # note: could be done differently: here the env rng is independent of `rng`.
     _env_rngs = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
 
     initial_state = jax.vmap(algo.initial_state, in_axes=(None, 0), axis_name="batch")
-    initial_state_b = jax.vmap(initial_state, in_axes=(0, None), axis_name="seed")
-    initial_state = jax.experimental.shard_map.shard_map(
+    initial_state_ = jax.vmap(initial_state, in_axes=(0, None), axis_name="seed")
+    initial_state_s = jax.jit(
         # Remove extra added dim from vmap.
-        lambda rng, env_rng: rearrange(initial_state_b(rng, env_rng), "seed 1 ... -> seed ..."),
-        mesh=mesh,
-        in_specs=(
-            PartitionSpec("seed"),
-            PartitionSpec("batch"),
+        lambda rng, env_rng: rearrange(initial_state_(rng, env_rng), "seed 1 ... -> seed ..."),
+        in_shardings=(
+            jax.NamedSharding(mesh, PartitionSpec("seed")),
+            jax.NamedSharding(mesh, PartitionSpec("batch")),
         ),
-        out_specs=runner_state_partitionspec,
-        # in_shardings=(
-        #     jax.NamedSharding(mesh, PartitionSpec("seed")),
-        #     jax.NamedSharding(mesh, PartitionSpec("batch")),
-        # ),
-        # out_shardings=runner_state_shardings,
-    )
-    initial_state_fn = jax.jit(
-        lambda rngs: initial_state(
-            rngs,
-            # todo: makes no sense, but seems important for both rngs to "be on the same mesh"?
-            jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices)),
-            # jax.vmap(jax.random.fold_in, in_axes=(0, 0))(
-            #     rngs, jnp.arange(config.data_parallel_devices)
-            # ),
-        )
+        out_shardings=runner_state_shardings,
     )
 
     # note: `main_loop` doesn't pass the env_rngs to initial_state atm, so we add it here for now
     # so it can be sharded properly.
+    # TODO: Pass env_rngs to the `main_loop` function instead and pass them to initial_state.
+    def initial_state_fn(rngs: jax.Array) -> RunnerState:
+        return initial_state_s(rngs, _env_rngs)
+
+    # initial_state_fn = lambda rngs: initial_state_s(rngs, _env_rngs)
+
+    # test_rngs = jax.vmap(jax.vmap(jax.random.key))(
+    #     jnp.arange(config.NUM_SEEDS * config.data_parallel_devices).reshape(config.NUM_SEEDS, -1)
+    # )
+    # TODO: getting this:  in get_test_metrics.
+    # ValueError: Mesh of both lhs and rhs should match. Got lhs: AbstractMesh((), axis_types=()) and rhs: AbstractMesh('seed': 2, 'batch': 1, axis_types=(Explicit, Explicit))
+    get_test_metrics_ = jax.vmap(algo.get_test_metrics, in_axes=(None, 0), axis_name="batch")
+    get_test_metrics = jax.vmap(
+        lambda _train_state, _rng: rearrange(
+            get_test_metrics_(_train_state, _rng), "1 ... -> ..."
+        ),
+        in_axes=(0, None),
+        axis_name="seed",
+    )
+    get_test_metrics = jax.jit(
+        get_test_metrics,
+        in_shardings=(
+            jax.NamedSharding(mesh, PartitionSpec("seed")),
+            jax.NamedSharding(mesh, PartitionSpec("batch")),
+        ),
+        out_shardings=jax.NamedSharding(mesh, PartitionSpec(None)),
+        # check_rep=False,
+    )
+
+    def _bad(*args):
+        raise RuntimeError(jax.tree.map(jax.typeof, *args))
 
     # Data parallelism:
     six_nones = (None,) * 6
     collect_transitions_fn = jax.vmap(
         algo.collect_transitions, in_axes=(None, 0, *six_nones), out_axes=1, axis_name="batch"
     )
-    collect_transitions_fn = jax.vmap(
+    collect_transitions_ = jax.vmap(
         collect_transitions_fn, in_axes=(0, None, *six_nones), axis_name="seed"
     )
+
     collect_transitions_fn = jax.jit(
-        collect_transitions_fn,
+        # collect_transitions_fn,
+        # Remove extra added dim from vmap.
+        lambda *_args: rearrange(collect_transitions_(*_args), "seed 1 ... -> seed ..."),
         in_shardings=(
             jax.NamedSharding(mesh, PartitionSpec("seed")),
             jax.NamedSharding(mesh, PartitionSpec("batch")),
@@ -329,38 +347,9 @@ def run_multiple_seeds_in_grid_shard_map(
             # infos
             jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
         ),
-        static_argnames=(
-            "env",
-            "env_params",
-            "num_envs",
-            "num_steps",
-            "epsilon",
-            "use_train_wrappers",
-        ),
+        static_argnums=range(2, 8),
+        # static_argnames=("env","env_params","num_envs","num_steps","epsilon","use_train_wrappers"),
     )
-
-    get_test_metrics = jax.vmap(algo.get_test_metrics, in_axes=(None, 0), axis_name="batch")
-    get_test_metrics_s = jax.vmap(
-        get_test_metrics, in_axes=(0, None), axis_name="seed"
-    )  # same test seed for each run?
-    get_test_metrics = jax.experimental.shard_map.shard_map(
-        lambda _train_state, _rng: jax.lax.all_gather(
-            get_test_metrics_s(_train_state, _rng), axis_name="seed", tiled=True
-        ),
-        mesh=mesh,
-        in_specs=(
-            PartitionSpec("seed"),
-            PartitionSpec("batch"),
-        ),
-        out_specs=PartitionSpec(),  # let jax.jit replicate them?
-        # in_shardings=(
-        #     jax.NamedSharding(mesh, PartitionSpec("seed")),
-        #     jax.NamedSharding(mesh, PartitionSpec("batch")),
-        # ),
-        # out_shardings=jax.NamedSharding(mesh, PartitionSpec("seed")),
-        check_rep=False,
-    )
-    get_test_metrics = jax.jit(get_test_metrics)
 
     update_step = jax.vmap(algo.update_step, in_axes=(0, None), axis_name="batch")
     update_step = jax.vmap(update_step, in_axes=(0, None), axis_name="seed")
@@ -430,7 +419,7 @@ def run_multiple_seeds_in_grid_shard_map(
         collect_transitions=collect_transitions_fn,
         wandb_run=wandb_runs,
         rng=rngs,
-        test_rng=test_rng,
+        test_rng=test_rngs,
     )
     # return [
     #     jax.tree.map(
