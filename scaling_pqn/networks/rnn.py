@@ -18,7 +18,7 @@ from gymnax.environments.environment import Environment
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper
 from scaling_pqn.networks.layers import BatchRenorm
-from scaling_pqn.utils import get_mesh_axis_size, register_dataclass
+from scaling_pqn.utils import register_dataclass
 
 
 class TrainStateWithBatchStats(TrainState):
@@ -97,7 +97,9 @@ class RNNQNetwork(nn.Module):
         last_action: jax.Array,
         train: bool = False,
     ):
-        axis_name = "batch" if get_mesh_axis_size("batch") else None
+        # FIXME:
+        # axis_name = "batch" if get_mesh_axis_size("batch") else None
+        axis_name = "batch"
         if self.norm_type == "layer_norm":
             normalize = lambda x: nn.LayerNorm(dtype=self.dtype, axis_name=axis_name)(x)  # noqa
         elif self.norm_type == "batch_norm":

@@ -8,7 +8,6 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Concatenate
 
 import chex
 import einops
@@ -17,6 +16,7 @@ import hydra_zen
 import jax
 import jax.experimental
 import jax.experimental.multihost_utils
+import jax.experimental.shard_map
 import jax.numpy as jnp
 import numpy as np
 import omegaconf
@@ -30,7 +30,6 @@ import wandb
 import yaml
 from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
 from hydra_plugins.auto_schema import auto_schema_plugin
-from jax.experimental.shard_map import shard_map
 from jax.sharding import AxisType, PartitionSpec
 from matplotlib import pyplot as plt
 from omegaconf import OmegaConf
@@ -201,10 +200,8 @@ def run(config_dict: dict) -> list[Results]:
 
     #     # Each run fits within one device.
     #     return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
-
-    # Each run needs multiple devices.
-    # if jax.device_count() == 1 and config.NUM_SEEDS == 1:
-    #     return single_run(algo, config, config_dict)
+    # BUG: Weird, getting OOM errors (and 'donated buffers could not be reused') when
+    # using this general function in the simple, 1-seed, 1-device case and 1024 envs!
     return run_multiple_seeds_in_grid_shard_map(algo, config, config_dict=config_dict)
 
 
@@ -232,8 +229,14 @@ def run_multiple_seeds_in_grid_shard_map(
     mesh = jax.make_mesh(
         (jax.device_count() // config.data_parallel_devices, config.data_parallel_devices),
         ("seed", "batch"),
-        axis_types=(AxisType.Explicit, AxisType.Explicit),  # todo: not sure what impact this has.
+        axis_types=(
+            AxisType.Explicit,
+            AxisType.Explicit,
+        ),  # todo: not 100% what the actual impact this has.
     )
+    jax.sharding.set_mesh(mesh)
+    jax.sharding.use_mesh(mesh).__enter__()
+
     logger.info(f"Running {config.NUM_SEEDS} seeds across a device mesh of size {mesh.shape}.")
     # divide the number of environments per device and re-wrap the environments? OR,
     # assume that the algo.config.NUM_ENVS is intended to be the number of environment
@@ -260,158 +263,135 @@ def run_multiple_seeds_in_grid_shard_map(
         expl_state=PartitionSpec("seed", "batch"),  # type: ignore
         rng=PartitionSpec("seed"),  # type: ignore
     )
-
-    def initial_state(rngs: jax.Array) -> RunnerState:
-        def _initial_state_single_device(rng: jax.Array, env_rngs: jax.Array):
-            assert env_rngs.shape == (1,)
-            env_rng = env_rngs[0]
-            state = algo.initial_state(rng, env_rng)  # use "full" algo here?
-            assert isinstance(state, RunnerState)
-            return state
-
-        def _initial_state(rngs: jax.Array):
-            # For each key in `rng`, do jax.fold_in(key, i) for i in range(data_parallel_devices).
-            env_rngs = jax.vmap(
-                jax.vmap(jax.random.fold_in, in_axes=(None, 0)), in_axes=(0, None)
-            )(rngs, jnp.arange(mesh.shape["batch"]))
-            return shard_map(
-                jax.vmap(_initial_state_single_device),
-                # lambda _rng, _env_rng: algo.initial_state(_rng, _env_rng[0])
-                mesh=mesh,
-                in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-                out_specs=runner_state_partitionspec,
-                check_rep=False,  # todo: fix the issue that prevents this from being used.
-            )(rngs, env_rngs)
-
-        return _initial_state(rngs)
-
-    def collect_transitions(
-        train_state: CustomTrainState,
-        rng: chex.PRNGKey,  # actually a single key atm.
-        *,
-        env: Environment[TEnvState, TEnvParams],
-        env_params: TEnvParams,
-        num_envs: int,
-        num_steps: int,
-        epsilon: float,
-        use_train_wrappers: bool = True,
-    ) -> tuple[Transition, EnvState, dict[str, jax.Array]]:
-        def _collect_transitions_single_device(_train_state: CustomTrainState, _rngs: jax.Array):
-            assert _rngs.shape == (), _rngs.shape
-            _rng = _rngs
-            transitions, env_states, infos = algo.collect_transitions(
-                _train_state,
-                _rng,
-                env=env,
-                env_params=env_params,
-                num_envs=num_envs,
-                num_steps=num_steps,
-                epsilon=epsilon,
-                use_train_wrappers=use_train_wrappers,
-            )
-            return jax.lax.all_gather(
-                (transitions, env_states, infos), axis_name="batch", axis=1, tiled=True
-            )
-
-        def _collect_transitions(rng: jax.Array):
-            # Get a different seed for each device in the data-parallel axis.
-            # For each key in `rng`, do jax.fold_in(key, i) for i in range(data_parallel_devices).
-            rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(
-                rng, jnp.arange(mesh.shape["batch"])
-            )
-            rngs = jnp.expand_dims(rngs, 0).repeat(config.NUM_SEEDS, axis=0)
-
-            return shard_map(
-                jax.vmap(jax.vmap(_collect_transitions_single_device, in_axes=(None, 0))),
-                mesh=mesh,
-                # same train state across devices, Different rng on each device.
-                in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-                # Same Transitions, env states, infos on all devices (concatenated).
-                out_specs=(
-                    PartitionSpec("seed"),
-                    PartitionSpec("seed"),
-                    PartitionSpec("seed"),
-                    # Alternatively (makes it possible to use `check_rep=True` below, but requires
-                    # explicit concat which I can't figure out how to do without getting an
-                    # "unbound axis 'batch'" error:
-                    # PartitionSpec(None, "batch"),
-                    # PartitionSpec(None, "batch"),
-                    # PartitionSpec(None, "batch"),
-                ),
-                check_rep=False,  # todo: Somehow add the gather below to fix this.
-            )(train_state, rngs)
-
-        # Concatenate along the batch axis.
-        # TODO: Getting "unbound axis 'batch'"" error
-        # transitions, env_states, infos = jax.lax.all_gather(
-        #     (transitions, env_states, infos), axis_name="batch", axis=1, tiled=True
-        # )
-        # TODO: Use this and check_rep=True above!
-        # jax.experimental.multihost_utils.process_allgather
-        transitions, env_states, infos = _collect_transitions(rng)
-
-        transitions, env_states, infos = jax.tree.map(
-            lambda v: einops.rearrange(v, "seed 1 num_envs ... -> seed num_envs ..."),
-            (transitions, env_states, infos),
-        )
-        return transitions, env_states, infos
-
-    def get_test_metrics(train_state: CustomTrainState, rng: jax.Array) -> dict[str, jax.Array]:
-        def _get_test_metrics_single_device(_train_state: CustomTrainState, _rng: jax.Array):
-            assert _rng.shape == (), _rng.shape
-            # _rng = _rng[0]
-            # Note: The pmean across the 'batch' axis is done inside get_test_metrics.
-            return algo.get_test_metrics(_train_state, _rng)
-
-        def _get_test_metrics(rng: jax.Array):
-            # Get a different seed for each device in the data-parallel axis.
-            rngs = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(
-                rng, jnp.arange(mesh.shape["batch"])
-            )
-            rngs = jnp.expand_dims(rngs, 0).repeat(config.NUM_SEEDS, axis=0)
-
-            # assert False, (jax.tree_map(jax.typeof, train_state.params), jax.typeof(test_rngs))
-            return shard_map(
-                # Note: The pmean across the 'batch' axis is done inside get_test_metrics.
-                jax.vmap(jax.vmap(_get_test_metrics_single_device, in_axes=(None, 0))),
-                mesh=mesh,
-                # TODO: Could specify a fancier in_specs and in_axes for vmap here since we have
-                # the train_state (and its static attributes!)
-                # using dataclasses.replace!
-                in_specs=(PartitionSpec("seed"), PartitionSpec("seed", "batch")),
-                out_specs=PartitionSpec("seed"),
-                check_rep=False,  # todo: fix the issue that prevents this being used.
-            )(train_state, rngs)
-
-        metrics = _get_test_metrics(rng)
-        # FIXME: extra unused dimension introduced by vmap?
-        metrics = rearrange(metrics, "seeds 1 ... -> seeds ...")
-        return metrics
-
-    update_step = shard_map(
-        jax.vmap(algo.update_step, in_axes=(0, None)),
-        mesh=mesh,
-        in_specs=(runner_state_partitionspec, PartitionSpec()),
-        # note: there's already a pmean in update_step across the batch axis for the train metrics.
-        out_specs=(runner_state_partitionspec, PartitionSpec("seed")),
-        check_rep=False,  # todo: fix the issue that prevents this being used.
+    runner_state_shardings = jax.tree.map(
+        lambda v: jax.NamedSharding(mesh, v), runner_state_partitionspec
     )
-
-    if config.jit:
-        initial_state = jax.jit(initial_state)
-        update_step = jax.jit(update_step, donate_argnums=0)
-        collect_transitions = jax.jit(
-            collect_transitions,
-            static_argnames=("env", "env_params", "num_envs", "num_steps", "use_train_wrappers"),
-        )
-        get_test_metrics = jax.jit(get_test_metrics)
-
     # TODO: If `config.SEED` is already a list, use it directly instead?
     seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
     # TODO: Vary the test rng as well?
-    test_seed = config.SEED + 123
+    test_seeds = seeds + 123
     rngs = jax.vmap(jax.random.key)(seeds)
-    test_rng = jax.random.key(test_seed)
+    test_rng = jax.vmap(jax.random.key)(test_seeds)
+
+    # note: could be done differently: here the env rng is independent of `rng`.
+    _env_rngs = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
+
+    initial_state = jax.vmap(algo.initial_state, in_axes=(None, 0), axis_name="batch")
+    initial_state_b = jax.vmap(initial_state, in_axes=(0, None), axis_name="seed")
+    initial_state = jax.experimental.shard_map.shard_map(
+        # Remove extra added dim from vmap.
+        lambda rng, env_rng: rearrange(initial_state_b(rng, env_rng), "seed 1 ... -> seed ..."),
+        mesh=mesh,
+        in_specs=(
+            PartitionSpec("seed"),
+            PartitionSpec("batch"),
+        ),
+        out_specs=runner_state_partitionspec,
+        # in_shardings=(
+        #     jax.NamedSharding(mesh, PartitionSpec("seed")),
+        #     jax.NamedSharding(mesh, PartitionSpec("batch")),
+        # ),
+        # out_shardings=runner_state_shardings,
+    )
+    initial_state_fn = jax.jit(
+        lambda rngs: initial_state(
+            rngs,
+            # todo: makes no sense, but seems important for both rngs to "be on the same mesh"?
+            jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices)),
+            # jax.vmap(jax.random.fold_in, in_axes=(0, 0))(
+            #     rngs, jnp.arange(config.data_parallel_devices)
+            # ),
+        )
+    )
+
+    # note: `main_loop` doesn't pass the env_rngs to initial_state atm, so we add it here for now
+    # so it can be sharded properly.
+
+    # Data parallelism:
+    six_nones = (None,) * 6
+    collect_transitions_fn = jax.vmap(
+        algo.collect_transitions, in_axes=(None, 0, *six_nones), out_axes=1, axis_name="batch"
+    )
+    collect_transitions_fn = jax.vmap(
+        collect_transitions_fn, in_axes=(0, None, *six_nones), axis_name="seed"
+    )
+    collect_transitions_fn = jax.jit(
+        collect_transitions_fn,
+        in_shardings=(
+            jax.NamedSharding(mesh, PartitionSpec("seed")),
+            jax.NamedSharding(mesh, PartitionSpec("batch")),
+        ),
+        out_shardings=(
+            # transitions
+            jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
+            # env states
+            jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
+            # infos
+            jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
+        ),
+        static_argnames=(
+            "env",
+            "env_params",
+            "num_envs",
+            "num_steps",
+            "epsilon",
+            "use_train_wrappers",
+        ),
+    )
+
+    get_test_metrics = jax.vmap(algo.get_test_metrics, in_axes=(None, 0), axis_name="batch")
+    get_test_metrics_s = jax.vmap(
+        get_test_metrics, in_axes=(0, None), axis_name="seed"
+    )  # same test seed for each run?
+    get_test_metrics = jax.experimental.shard_map.shard_map(
+        lambda _train_state, _rng: jax.lax.all_gather(
+            get_test_metrics_s(_train_state, _rng), axis_name="seed", tiled=True
+        ),
+        mesh=mesh,
+        in_specs=(
+            PartitionSpec("seed"),
+            PartitionSpec("batch"),
+        ),
+        out_specs=PartitionSpec(),  # let jax.jit replicate them?
+        # in_shardings=(
+        #     jax.NamedSharding(mesh, PartitionSpec("seed")),
+        #     jax.NamedSharding(mesh, PartitionSpec("batch")),
+        # ),
+        # out_shardings=jax.NamedSharding(mesh, PartitionSpec("seed")),
+        check_rep=False,
+    )
+    get_test_metrics = jax.jit(get_test_metrics)
+
+    update_step = jax.vmap(algo.update_step, in_axes=(0, None), axis_name="batch")
+    update_step = jax.vmap(update_step, in_axes=(0, None), axis_name="seed")
+    update_step = jax.jit(
+        update_step,
+        in_shardings=(
+            runner_state_shardings,
+            jax.NamedSharding(mesh, PartitionSpec()),
+        ),
+        out_shardings=(
+            runner_state_shardings,
+            # train metrics (averaged between devices, so no 'batch' dim).
+            jax.NamedSharding(mesh, PartitionSpec("seed")),
+        ),
+    )
+    # update_step = shard_map(,
+    #     mesh=mesh,
+    #     in_specs=(runner_state_partitionspec, PartitionSpec()),
+    #     # note: there's already a pmean in update_step across the batch axis for the train metrics.
+    #     out_specs=(runner_state_partitionspec, PartitionSpec("seed")),
+    #     check_rep=False,  # todo: fix the issue that prevents this being used.
+    # )
+
+    # if config.jit:
+    #     initial_state = jax.jit(initial_state)
+    #     update_step = jax.jit(update_step, donate_argnums=0)
+    #     collect_transitions = jax.jit(
+    #         collect_transitions,
+    #         static_argnames=("env", "env_params", "num_envs", "num_steps", "use_train_wrappers"),
+    #     )
+    #     get_test_metrics = jax.jit(get_test_metrics)
 
     # note: doesn't work with devices on a different node apparently.
     # with jax.sharding.use_mesh(mesh):
@@ -437,29 +417,28 @@ def run_multiple_seeds_in_grid_shard_map(
             },
             mode=config.WANDB_MODE,
         )
-        # for j, seed in enumerate(device_seeds)
-        for i, seed in enumerate(seeds)
+        for i, (seed, test_seed) in enumerate(zip(seeds, test_seeds))
     ]
 
-    with jax.sharding.use_mesh(mesh):
-        results = main_loop(
-            algo=algo,
-            config=config,
-            initial_state=initial_state,
-            get_test_metrics=get_test_metrics,
-            update_step=update_step,
-            collect_transitions=collect_transitions,
-            wandb_run=wandb_runs,
-            rng=rngs,
-            test_rng=test_rng,
-        )
-        # return [
-        #     jax.tree.map(
-        #         lambda v: jax.experimental.multihost_utils.process_allgather(v)[i], results
-        #     )
-        #     for i in range(config.NUM_SEEDS)
-        # ]
-        return results  # todo: Wrong, but unused atm so it's not a big deal. Avoids gather/etc issues.
+    # with jax.sharding.use_mesh(mesh):
+    results = main_loop(
+        algo=algo,
+        config=config,
+        initial_state=initial_state_fn,
+        get_test_metrics=get_test_metrics,
+        update_step=update_step,
+        collect_transitions=collect_transitions_fn,
+        wandb_run=wandb_runs,
+        rng=rngs,
+        test_rng=test_rng,
+    )
+    # return [
+    #     jax.tree.map(
+    #         lambda v: jax.experimental.multihost_utils.process_allgather(v)[i], results
+    #     )
+    #     for i in range(config.NUM_SEEDS)
+    # ]
+    return results  # todo: Wrong, but unused atm so it's not a big deal. Avoids gather/etc issues.
 
 
 def main_loop[**P](
@@ -471,7 +450,7 @@ def main_loop[**P](
         [RunnerState, jax.Array], tuple[RunnerState, dict[str, jax.Array] | Metrics]
     ],
     collect_transitions: Callable[
-        Concatenate[CustomTrainState, chex.PRNGKey, P],
+        [CustomTrainState, chex.PRNGKey, Environment, TEnvParams, int, int, float, bool],
         tuple[Transition, LogEnvState | EnvState, dict[str, jax.Array]],
     ],
     wandb_run: Run | NestedSequence[Run],
@@ -524,7 +503,7 @@ def main_loop[**P](
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     test_metrics = add_prefix("test/", test_metrics)
-    logger.debug(
+    logger.info(
         "test metrics shape: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, test_metrics))
     )
 
@@ -535,20 +514,24 @@ def main_loop[**P](
         ),
     )
     # todo: check if using check_rep=False within `replicate` is actually Ok. Are the values *actually* replicated correctly?
-    # assert False, test_metrics["returned_episode_returns"]
-
-    wandb_log(wandb_run, replicate(test_metrics), step=current_timestep)
+    wandb_log(wandb_run, test_metrics, step=current_timestep)
 
     def make_and_log_gif(runner_state: RunnerState):
         transitions, env_states, _infos = collect_transitions(
             runner_state.train_state,
             test_rng,
-            env=algo.base_test_env,
-            env_params=algo.base_test_env_params,
-            num_steps=algo.config.NUM_STEPS,
-            num_envs=max(1, 4 // config.data_parallel_devices),
-            epsilon=0.0,
-            use_train_wrappers=False,
+            # env=algo.base_test_env,
+            algo.base_test_env,
+            # env_params=algo.base_test_env_params,
+            algo.base_test_env_params,
+            # num_steps=algo.config.NUM_STEPS,
+            algo.config.NUM_STEPS,
+            # num_envs=max(1, 4 // config.data_parallel_devices),
+            max(1, 4 // config.data_parallel_devices),
+            # epsilon=0.0,
+            0.0,
+            # use_train_wrappers=False,
+            False,
         )
         assert isinstance(transitions, Transition)
         log_gif(
@@ -585,21 +568,6 @@ def main_loop[**P](
             if config.NUM_SEEDS == 1
             else f"Training ({config.NUM_SEEDS} seeds in parallel)"
         ),
-        # progress=(
-        #     "[progress.description]{task.description}"
-        #     "[progress.percentage]{task.percentage:>4.0f}%",
-        #     rich.progress.BarColumn(bar_width=None),
-        #     tqdm.rich.FractionColumn(unit_scale=steps_per_iter, unit_divisor=1000),
-        #     "[",
-        #     rich.progress.TimeElapsedColumn(),
-        #     "<",
-        #     rich.progress.TimeRemainingColumn(),
-        #     ",",
-        #     tqdm.rich.RateColumn(
-        #         unit="Environment steps", unit_scale=steps_per_iter, unit_divisor=1000
-        #     ),
-        #     "]",
-        # ),
     ):
         start = time.time()
         runner_state, train_metrics = time_fn(update_step, f"Step {step}")(

@@ -460,9 +460,9 @@ class Baseline:
         )
 
         env_steps_per_update_step = self.config.NUM_ENVS * self.config.NUM_STEPS
-        if get_mesh_axis_size("batch"):
-            # Use psum to get the total value (could also just multiply by the value, but eh)
-            env_steps_per_update_step = jax.lax.psum(env_steps_per_update_step, axis_name="batch")
+        # if get_mesh_axis_size("batch"):
+        # Use psum to get the total value (could also just multiply by the value, but eh)
+        env_steps_per_update_step = jax.lax.psum(env_steps_per_update_step, axis_name="batch")
         # todo: Is this right? Should we add one if we're resuming?
         current_update = runner_state.train_state.timesteps // env_steps_per_update_step
         # todo: should we shard_map here instead of around `train`?
@@ -553,6 +553,7 @@ class Baseline:
                 reward_scale=self.config.REW_SCALE,
             ),
             init=(expl_state, initial_buffer_key),
+            # TODO: Don't collect (or pass around) the extra `NUM_STEPS` steps here.
             xs=jnp.arange(config.NUM_STEPS + config.MEMORY_WINDOW),
             length=(config.NUM_STEPS + config.MEMORY_WINDOW),
             # desc="Collecting initial random transitions",
@@ -647,8 +648,8 @@ class Baseline:
             lambda x: jnp.mean(x, where=infos["returned_episode"]),
             infos,
         )
-        if get_mesh_axis_size("batch"):
-            done_infos = jax.lax.pmean(done_infos, axis_name="batch")
+        # if get_mesh_axis_size("batch"):
+        done_infos = jax.lax.pmean(done_infos, axis_name="batch")
         return done_infos
 
     # todo: understand why this is a different function (does basically the same as step_env but with epsilon=0, no?)
@@ -829,8 +830,8 @@ class Baseline:
             infos,
         )
         train_metrics.update(done_infos)
-        if get_mesh_axis_size("batch"):
-            train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
+        # if get_mesh_axis_size("batch"):
+        train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
         # TODO: Re-add this outside `update_step` (in a sharded, smart way).
         # if config.TEST_DURING_TRAINING:
         #     rng, _rng = jax.random.split(rng)
@@ -977,10 +978,10 @@ class Baseline:
         chosen_action_qvals = chosen_action_qvals[:-1].reshape(-1)  # (num_steps-1*batch_size,)
 
         loss = 0.5 * jnp.square(chosen_action_qvals - target).mean()
-        if get_mesh_axis_size("batch"):
-            loss = jax.lax.pmean(loss, axis_name="batch")
-            # todo: probably not necessary (already passing the `axis_name="batch"` to the BatchNorm layers)
-            # updates = jax.lax.pmean(updates, axis_name="batch")
+        # if get_mesh_axis_size("batch"):
+        loss = jax.lax.pmean(loss, axis_name="batch")
+        # todo: probably not necessary (already passing the `axis_name="batch"` to the BatchNorm layers)
+        # updates = jax.lax.pmean(updates, axis_name="batch")
 
         return loss, (updates, chosen_action_qvals)
 
@@ -1169,7 +1170,8 @@ class Baseline:
             optax.radam(learning_rate=lr),
         )
         train_state = CustomTrainState.create(
-            apply_fn=network.apply,
+            # apply_fn=network.apply, # TODO: Never actually used, makes it harder to specify in_specs for shard-map!
+            apply_fn=None,
             params=network_variables["params"],
             batch_stats=network_variables["batch_stats"],
             tx=tx,
@@ -1181,7 +1183,7 @@ class Baseline:
         train_state: CustomTrainState,
         rng: chex.PRNGKey,
         # IDEA: reuse this function in other places than just gif creation.
-        *,
+        # *,
         env: Environment[TEnvState, TEnvParams],
         env_params: TEnvParams,
         num_envs: int = 1,
