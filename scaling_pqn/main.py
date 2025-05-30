@@ -28,7 +28,7 @@ import tqdm
 import tqdm.rich
 import wandb
 import yaml
-from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
+from gymnax.environments.environment import Environment, EnvParams, EnvState, TEnvParams, TEnvState
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.sharding import AxisType, PartitionSpec
 from matplotlib import pyplot as plt
@@ -263,6 +263,7 @@ def run_multiple_seeds_in_grid_shard_map(
         expl_state=PartitionSpec("seed", "batch"),  # type: ignore
         rng=PartitionSpec("seed"),  # type: ignore
     )
+
     runner_state_shardings = jax.tree.map(
         lambda v: jax.NamedSharding(mesh, v), runner_state_partitionspec
     )
@@ -274,12 +275,59 @@ def run_multiple_seeds_in_grid_shard_map(
     test_rngs = jax.vmap(jax.random.key)(test_seeds)
 
     # note: could be done differently: here the env rng is independent of `rng`.
-    _env_rngs = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
+    env_rngs = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
 
+    wandb_runs = [
+        wandb_init(
+            i=i,
+            # j=j,
+            config=config_dict
+            | {
+                "seed": seed,
+                "test_seed": test_seed,
+                "algo": (
+                    config_dict["algo"]
+                    | {  # Log the effective number of environments with data-parallelism turned on.
+                        "NUM_ENVS": algo.config.NUM_ENVS * config.data_parallel_devices,
+                        "TEST_NUM_ENVS": algo.config.TEST_NUM_ENVS * config.data_parallel_devices,
+                    }
+                ),
+            },
+            mode=config.WANDB_MODE,
+        )
+        for i, (seed, test_seed) in enumerate(zip(seeds, test_seeds))
+    ]
+
+    run_fn = functools.partial(
+        main_loop_jittable,
+        # rng=rngs,
+        # test_rng=test_rngs,
+        # env_rngs=env_rngs,
+        wandb_run=tuple(wandb_runs),
+        algo=algo,
+        config=config,
+        mesh=mesh,
+    )
+    run_fn = jax.vmap(run_fn, in_axes=(None, None, 0), axis_name="batch")
+    run_fn = jax.vmap(run_fn, in_axes=(0, 0, None), axis_name="seed")
+
+    def _sharding(*spec: str | None) -> jax.NamedSharding:
+        return jax.NamedSharding(mesh, PartitionSpec(*spec))
+
+    results = jax.jit(
+        run_fn,
+        in_shardings=(_sharding("seed"), _sharding("seed"), _sharding("batch")),
+        out_shardings=_sharding(),
+    )(rngs, test_rngs, env_rngs)
+    return results
+
+
+def _unused():
     initial_state = jax.vmap(algo.initial_state, in_axes=(None, 0), axis_name="batch")
     initial_state_ = jax.vmap(initial_state, in_axes=(0, None), axis_name="seed")
-    initial_state_s = jax.jit(
+    initial_state = jax.jit(
         # Remove extra added dim from vmap.
+        # initial_state_,
         lambda rng, env_rng: rearrange(initial_state_(rng, env_rng), "seed 1 ... -> seed ..."),
         in_shardings=(
             jax.NamedSharding(mesh, PartitionSpec("seed")),
@@ -291,8 +339,6 @@ def run_multiple_seeds_in_grid_shard_map(
     # note: `main_loop` doesn't pass the env_rngs to initial_state atm, so we add it here for now
     # so it can be sharded properly.
     # TODO: Pass env_rngs to the `main_loop` function instead and pass them to initial_state.
-    def initial_state_fn(rngs: jax.Array) -> RunnerState:
-        return initial_state_s(rngs, _env_rngs)
 
     # initial_state_fn = lambda rngs: initial_state_s(rngs, _env_rngs)
 
@@ -303,9 +349,10 @@ def run_multiple_seeds_in_grid_shard_map(
     # ValueError: Mesh of both lhs and rhs should match. Got lhs: AbstractMesh((), axis_types=()) and rhs: AbstractMesh('seed': 2, 'batch': 1, axis_types=(Explicit, Explicit))
     get_test_metrics_ = jax.vmap(algo.get_test_metrics, in_axes=(None, 0), axis_name="batch")
     get_test_metrics = jax.vmap(
-        lambda _train_state, _rng: rearrange(
-            get_test_metrics_(_train_state, _rng), "1 ... -> ..."
-        ),
+        get_test_metrics_,
+        # lambda _train_state, _rng: rearrange(
+        #     get_test_metrics_(_train_state, _rng), "1 ... -> ..."
+        # ),
         in_axes=(0, None),
         axis_name="seed",
     )
@@ -324,46 +371,84 @@ def run_multiple_seeds_in_grid_shard_map(
 
     # Data parallelism:
     six_nones = (None,) * 6
-    collect_transitions_fn = jax.vmap(
-        algo.collect_transitions, in_axes=(None, 0, *six_nones), out_axes=1, axis_name="batch"
-    )
-    collect_transitions_ = jax.vmap(
-        collect_transitions_fn, in_axes=(0, None, *six_nones), axis_name="seed"
-    )
-
-    collect_transitions_fn = jax.jit(
+    collect_transitions = jax.jit(
         # collect_transitions_fn,
-        # Remove extra added dim from vmap.
-        lambda *_args: rearrange(collect_transitions_(*_args), "seed 1 ... -> seed ..."),
+        jax.vmap(
+            jax.vmap(
+                algo.collect_transitions,
+                in_axes=(None, 0, *six_nones),
+                axis_name="batch",
+            ),
+            in_axes=(0, None, *six_nones),
+            axis_name="seed",
+        ),
         in_shardings=(
             jax.NamedSharding(mesh, PartitionSpec("seed")),
             jax.NamedSharding(mesh, PartitionSpec("batch")),
         ),
         out_shardings=(
             # transitions
-            jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
+            # jax.NamedSharding(mesh, PartitionSpec()),
+            jax.NamedSharding(mesh, PartitionSpec("seed", "batch")),
             # env states
-            jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
+            # jax.NamedSharding(mesh, PartitionSpec()),
+            jax.NamedSharding(mesh, PartitionSpec("seed", "batch")),
             # infos
-            jax.NamedSharding(mesh, PartitionSpec("seed", None, "batch")),
+            # jax.NamedSharding(mesh, PartitionSpec()),
+            jax.NamedSharding(mesh, PartitionSpec("seed", "batch")),
         ),
         static_argnums=range(2, 8),
         # static_argnames=("env","env_params","num_envs","num_steps","epsilon","use_train_wrappers"),
     )
 
-    update_step = jax.vmap(algo.update_step, in_axes=(0, None), axis_name="batch")
+    def _collect_transitions_fn(
+        train_state: CustomTrainState,
+        rng: chex.PRNGKey,
+        env: Environment,
+        env_params: EnvParams,
+        num_envs: int,
+        num_steps: int,
+        epsilon: float,
+        use_train_wrappers: bool,
+    ) -> tuple[Transition, LogEnvState | EnvState, dict[str, jax.Array]]:
+        transitions, env_states, infos = collect_transitions(
+            train_state,
+            rng,
+            env,
+            env_params,
+            num_envs,
+            num_steps,
+            epsilon,
+            use_train_wrappers,
+        )
+        # Things are supposed to be replicated across the 'batch' axis.
+        # return transitions, env_states, infos
+        return rearrange(
+            (transitions, env_states, infos),
+            "seed batch num_envs ... -> seed (batch num_envs) ...",
+            # batch=config.data_parallel_devices, # seems wrong for some reason, things a replicated?
+            seed=config.NUM_SEEDS,
+        )
+
+    update_step = jax.vmap(
+        algo.update_step,
+        in_axes=(runner_state_dataparallel_vmapping_dims, None),
+        out_axes=(runner_state_dataparallel_vmapping_dims, 0),
+        axis_name="batch",
+    )
     update_step = jax.vmap(update_step, in_axes=(0, None), axis_name="seed")
     update_step = jax.jit(
         update_step,
         in_shardings=(
             runner_state_shardings,
-            jax.NamedSharding(mesh, PartitionSpec()),
+            jax.NamedSharding(mesh, PartitionSpec()),  # step
         ),
         out_shardings=(
             runner_state_shardings,
             # train metrics (averaged between devices, so no 'batch' dim).
             jax.NamedSharding(mesh, PartitionSpec("seed")),
         ),
+        donate_argnums=0,  # Try to have jit reuse the memory (do things in-place if possible).
     )
     # update_step = shard_map(,
     #     mesh=mesh,
@@ -388,38 +473,29 @@ def run_multiple_seeds_in_grid_shard_map(
     #         jax.device_put(rngs, jax.NamedSharding(mesh, PartitionSpec("seed")))
     #     )
 
-    wandb_runs = [
-        wandb_init(
-            i=i,
-            # j=j,
-            config=config_dict
-            | {
-                "seed": seed,
-                "test_seed": test_seed,
-                "algo": (
-                    config_dict["algo"]
-                    | {  # Log the effective number of environments with data-parallelism turned on.
-                        "NUM_ENVS": algo.config.NUM_ENVS * config.data_parallel_devices,
-                        "TEST_NUM_ENVS": algo.config.TEST_NUM_ENVS * config.data_parallel_devices,
-                    }
-                ),
-            },
-            mode=config.WANDB_MODE,
-        )
-        for i, (seed, test_seed) in enumerate(zip(seeds, test_seeds))
-    ]
-
     # with jax.sharding.use_mesh(mesh):
-    results = main_loop(
+    results = jax.jit(
+        functools.partial(main_loop_jittable, wandb_run=tuple(wandb_runs)),
+        static_argnames=[
+            "algo",
+            "config",
+            "initial_state",
+            "get_test_metrics",
+            "update_step",
+            "wandb_run",
+            "mesh",
+        ],
+    )(
         algo=algo,
         config=config,
-        initial_state=initial_state_fn,
+        initial_state=initial_state,
         get_test_metrics=get_test_metrics,
         update_step=update_step,
-        collect_transitions=collect_transitions_fn,
-        wandb_run=wandb_runs,
+        # collect_transitions=collect_transitions,
         rng=rngs,
         test_rng=test_rngs,
+        env_rngs=env_rngs,
+        mesh=mesh,
     )
     # return [
     #     jax.tree.map(
@@ -430,21 +506,23 @@ def run_multiple_seeds_in_grid_shard_map(
     return results  # todo: Wrong, but unused atm so it's not a big deal. Avoids gather/etc issues.
 
 
-def main_loop[**P](
+def main_loop(
     algo: Baseline,
     config: Config,
-    initial_state: Callable[[jax.Array], RunnerState],
+    initial_state: Callable[[jax.Array, jax.Array], RunnerState],
     get_test_metrics: Callable[[CustomTrainState, jax.Array], dict[str, jax.Array]],
     update_step: Callable[
         [RunnerState, jax.Array], tuple[RunnerState, dict[str, jax.Array] | Metrics]
     ],
     collect_transitions: Callable[
-        [CustomTrainState, chex.PRNGKey, Environment, TEnvParams, int, int, float, bool],
+        [CustomTrainState, chex.PRNGKey, Environment, EnvParams, int, int, float, bool],
         tuple[Transition, LogEnvState | EnvState, dict[str, jax.Array]],
     ],
     wandb_run: Run | NestedSequence[Run],
     rng: jax.Array,
+    env_rngs: jax.Array,
     test_rng: jax.Array,
+    mesh: jax.sharding.Mesh,
 ) -> Results:
     # todo: Add a log_dir argument, or use the wandb_run.dir ?
     base_log_dir = Path(f"logs/{os.environ['SLURM_JOB_ID']}")
@@ -454,7 +532,7 @@ def main_loop[**P](
         suffix = "_".join(map(str, grid_pos))
         return base_log_dir / suffix
 
-    runner_state = time_fn(initial_state)(rng)
+    runner_state = time_fn(initial_state)(rng, env_rngs)
     assert isinstance(runner_state, RunnerState)
     logger.info(
         "Initial runner state: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, runner_state))
@@ -526,8 +604,8 @@ def main_loop[**P](
         log_gif(
             algo.env,
             algo.env_params,
-            env_states=replicate(env_states),
-            rewards=replicate(transitions.reward),
+            env_states=replicate(env_states, mesh=mesh),
+            rewards=replicate(transitions.reward, mesh=mesh),
             wandb_run=wandb_run,
             runner_state=runner_state,
             current_timestep=runner_state.train_state.timesteps,
@@ -535,7 +613,8 @@ def main_loop[**P](
         )
 
     train_metrics = None
-    make_and_log_gif(runner_state)
+    # TODO: Re-enable. Causes trouble atm.
+    # make_and_log_gif(runner_state)
 
     # todo: Would be nicer to use a rich progress bar, but the env steps per second aren't
     # displayed properly.
@@ -578,7 +657,7 @@ def main_loop[**P](
         if step % log_interval == 0:
             wandb_log(
                 wandb_run,
-                replicate(train_metrics),
+                replicate(train_metrics, mesh=mesh),
                 step=current_timestep,
             )
 
@@ -602,30 +681,146 @@ def main_loop[**P](
             logger.info(
                 "Test metrics at step %s: %s",
                 step,
-                replicate(test_metrics["test/returned_episode_returns"]),
+                replicate(test_metrics["test/returned_episode_returns"], mesh=mesh),
             )
             wandb_log(
                 wandb_run,
-                replicate(test_metrics),
+                replicate(test_metrics, mesh=mesh),
                 step=current_timestep,
             )
 
     # runner_state, train_metrics, test_metrics = normal_loop(runner_state, test_metrics)
-    make_and_log_gif(runner_state)
+    # TODO: Re-enable. Causes issues atm.
+    # make_and_log_gif(runner_state)
     assert train_metrics is not None
 
     test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     logger.info(
         "Final test metrics: %s",
-        replicate(test_metrics["returned_episode_returns"]),
+        replicate(test_metrics["returned_episode_returns"], mesh=mesh),
     )
     wandb_log(
         wandb_run,
-        replicate(add_prefix("test/", test_metrics)),
+        replicate(add_prefix("test/", test_metrics), mesh=mesh),
         step=current_timestep,
     )
     return Results(
         runner_state=runner_state, test_metrics=test_metrics, train_metrics=train_metrics
+    )
+
+
+def main_loop_jittable(
+    rng: jax.Array,
+    env_rngs: jax.Array,
+    test_rng: jax.Array,
+    algo: Baseline,
+    config: Config,
+    wandb_run: Run | NestedSequence[Run],
+    mesh: jax.sharding.Mesh,
+) -> Results:
+    # todo: Add a log_dir argument, or use the wandb_run.dir ?
+    base_log_dir = Path(f"logs/{os.environ['SLURM_JOB_ID']}")
+
+    def get_log_dir(grid_pos: tuple[int, ...]) -> Path:
+        # Also works fine with empty grid_pos: gives the base log dir.
+        suffix = "_".join(map(str, grid_pos))
+        return base_log_dir / suffix
+
+    runner_state = time_fn(algo.initial_state)(rng, env_rngs)
+    assert isinstance(runner_state, RunnerState)
+    logger.info(
+        "Initial runner state: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, runner_state))
+    )
+
+    # TODO: Fix this when resuming.
+    # current_timestep = int(first_val(runner_state.train_state.timesteps))
+    current_timestep = 0
+
+    # Log at least every after each 5 % of the total number of updates
+    # note, here `data_parallel_devices` is actually assumed to be 1.
+    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+    current_iteration = current_timestep // steps_per_iter  # todo: +1 when resuming?
+    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // steps_per_iter
+    remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
+    logger.info(f"Total number of iterations left to do: {remaining_iterations}")
+
+    # TODO: Use CLU perhaps in this (normal, non-jitted) loop?
+    if config.log_interval == 0:
+        # Turn off logging entirely
+        log_interval = remaining_iterations
+    else:
+        assert 0 <= config.log_interval < 1
+        log_interval = math.ceil(config.log_interval * remaining_iterations)
+        logger.info(
+            f"Will log train metrics every {log_interval} iterations ({log_interval * steps_per_iter} env steps)."
+        )
+    if config.test_interval == 0:
+        # Turn off logging entirely
+        test_interval = remaining_iterations
+    else:
+        assert 0 <= config.test_interval < 1
+        test_interval = math.ceil(config.test_interval * remaining_iterations)
+        logger.info(
+            f"Will evaluate and log test metrics every {test_interval} iterations ({test_interval * steps_per_iter} env steps)."
+        )
+
+    test_metrics = algo.get_test_metrics(runner_state.train_state, test_rng)
+    test_metrics = add_prefix("test/", test_metrics)
+    logger.info(
+        "test metrics shape: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, test_metrics))
+    )
+
+    jax.debug.print("Initial test metrics: {}", test_metrics["test/returned_episode_returns"])
+    # todo: check if using check_rep=False within `replicate` is actually Ok. Are the values *actually* replicated correctly?
+    # wandb_log(wandb_run, test_metrics, step=current_timestep)
+
+    # TODO: Re-enable. Causes trouble atm.
+    # make_and_log_gif(runner_state)
+
+    # todo: Would be nicer to use a rich progress bar, but the env steps per second aren't
+    # displayed properly.
+    # tqdm.rich.tqdm_rich
+    # todo: Actually try to convert the wandb.log calls into jax callbacks (again), might enable
+    # more overlap between training and logging
+    # import rich.progress
+    # import tqdm.rich
+
+    def iteration(
+        runner_state_and_test_metrics: tuple[RunnerState, dict[str, jax.Array]],
+        iteration: jax.Array,
+    ):
+        runner_state, previous_test_metrics = runner_state_and_test_metrics
+        runner_state, train_metrics = algo.update_step(runner_state, iteration)
+        test_metrics = jax.lax.cond(
+            iteration % test_interval == 0,
+            lambda train_state, _prev_metrics: add_prefix(
+                "test/", algo.get_test_metrics(train_state, rng=test_rng)
+            ),
+            lambda _train_state, prev_metrics: prev_metrics,
+            runner_state.train_state,
+            previous_test_metrics,
+        )
+        jax.debug.print(
+            "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
+        )
+        # wandb_log(
+        #     wandb_run,
+        #     replicate(train_metrics, mesh=mesh),
+        #     step=current_timestep,
+        # )
+        return (runner_state, test_metrics), (train_metrics, test_metrics)
+
+    (runner_state, final_test_metrics), (all_train_metrics, all_test_metrics) = jax.lax.scan(
+        iteration,
+        init=(runner_state, test_metrics),
+        xs=jnp.arange(current_iteration, total_iterations),
+        length=(total_iterations - current_iteration),
+    )
+    # todo: slice to get only the "new" test metrics with `jnp.arange(iters) % test_interval == 0`
+    # test_metrics = get_test_metrics(runner_state.train_state, test_rng)
+    jax.debug.print("Final test metrics: {}", final_test_metrics["test/returned_episode_returns"])
+    return Results(
+        runner_state=runner_state, test_metrics=all_test_metrics, train_metrics=all_train_metrics
     )
 
 
@@ -731,9 +926,9 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
-def rearrange[T](v: T, pattern: str) -> T:
+def rearrange[T](v: T, pattern: str, **kwargs) -> T:
     """einops.rearrange applicable to pytrees (as well as tensors)."""
-    return jax.tree.map(functools.partial(einops.rearrange, pattern=pattern), v)
+    return jax.tree.map(functools.partial(einops.rearrange, pattern=pattern, **kwargs), v)
 
 
 def time_fn[**P, OutT](fn: Callable[P, OutT], desc: str = ""):

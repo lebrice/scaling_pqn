@@ -25,18 +25,19 @@ AxisName = Hashable
 SCRATCH = Path(os.environ["SCRATCH"]) if "SCRATCH" in os.environ else None
 
 
-def replicate[T](value: T) -> T:
+def replicate[T](value: T, mesh: Mesh) -> T:
     # mesh = jax.sharding.get_abstract_mesh()
     # if mesh is None or mesh.size == 1:
     #     return value
-    return jax.lax.all_gather(value, axis_name="seed", tiled=True)
-    # return jax.experimental.shard_map.shard_map(
-    #     lambda x: jax.lax.all_gather(x, axis_name="seed", tiled=True),
-    #     mesh=mesh,
-    #     in_specs=jax.sharding.PartitionSpec("seed"),
-    #     out_specs=jax.sharding.PartitionSpec(),
-    #     check_rep=False,
-    # )(value)
+    return value
+    # return jax.lax.all_gather(value, axis_name="seed", tiled=True)
+    return jax.experimental.shard_map.shard_map(
+        lambda x: jax.lax.all_gather(x, axis_name="seed", tiled=True),
+        mesh=mesh,
+        in_specs=jax.sharding.PartitionSpec("seed"),
+        out_specs=jax.sharding.PartitionSpec(),
+        check_rep=False,
+    )(value)
 
 
 def vmap_positionals[**P, OutT](

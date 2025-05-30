@@ -104,6 +104,24 @@ class Visualizer(GymnaxVisualizer, Generic[TEnvState, TEnvParams]):
                     jax.tree.map(operator.itemgetter((env_index, t)), self.state_seq)
                     for t in range(self.reward_seq.shape[0])
                 ]
+            elif self.reward_seq.ndim == 3:
+                # seed b t
+                env_index = 0
+                num_seeds = self.reward_seq.shape[0]
+                timesteps = self.reward_seq.shape[1]
+
+                assert False, (
+                    jax.typeof(self.reward_seq),
+                    jax.tree.map(jax.typeof, self.state_seq),
+                )
+                self.reward_seq = self.reward_seq[:, env_index, :]
+                self.state_seq = [
+                    [
+                        jax.tree.map(operator.itemgetter((seed, env_index, t)), self.state_seq)
+                        for t in range(timesteps)
+                    ]
+                    for seed in range(num_seeds)
+                ]
             else:
                 raise NotImplementedError(
                     f"Reward sequence should be 1d or 2d, but got shape {self.reward_seq.shape}"
