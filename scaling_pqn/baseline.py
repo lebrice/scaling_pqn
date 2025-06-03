@@ -553,9 +553,8 @@ class Baseline:
                 reward_scale=self.config.REW_SCALE,
             ),
             init=(expl_state, initial_buffer_key),
-            # TODO: Don't collect (or pass around) the extra `NUM_STEPS` steps here.
-            xs=jnp.arange(config.NUM_STEPS + config.MEMORY_WINDOW),
-            length=(config.NUM_STEPS + config.MEMORY_WINDOW),
+            xs=jnp.arange(config.MEMORY_WINDOW),
+            length=(config.MEMORY_WINDOW),
             # desc="Collecting initial random transitions",
             # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
             # unit_scale=env_steps_per_loop_iteration,
@@ -787,24 +786,31 @@ class Baseline:
 
         # update timesteps count
         train_state = train_state.replace(timesteps=train_state.timesteps + env_steps_taken)
-        # insert the new transitions into the memory
-        # There is always a total of config.NUM_STEPS + config.MEMORY_WINDOW transitions in the buffer.
-        memory_transitions = jax.tree.map(
-            lambda memory, current: jnp.concatenate(
-                [memory[-config.MEMORY_WINDOW :], current], axis=0
-            ),
-            memory_transitions,
-            transitions,
-        )
+        # There are `config.MEMORY_WINDOW` transitions in the memory buffer.
 
-        assert config.MEMORY_WINDOW >= 0
+        if config.MEMORY_WINDOW > 0:
+            # Create the train data by concatenating the memory + current transitions.
+            train_transitions = jax.tree.map(
+                lambda memory, current: jnp.concatenate([memory, current]),
+                memory_transitions,
+                transitions,
+            )
+            assert config.MEMORY_WINDOW > 0
+            # Take the last `MEMORY_WINDOW` transitions as the new memory buffer.
+            memory_transitions = jax.tree.map(
+                lambda buffer: buffer[-config.MEMORY_WINDOW :],
+                train_transitions,
+            )
+        else:
+            # Otherwise the memory_transitions just stays as-is (a 0-length array).
+            train_transitions = transitions
 
         # NETWORKS UPDATE
         (train_state, rng), (loss, qvals) = jax.lax.scan(
             lambda train_state_and_rng, _epoch_index: self._learn_epoch(
                 train_state_and_rng,
                 _epoch_index,
-                transitions=memory_transitions,
+                transitions=train_transitions,
             ),
             init=(train_state, rng),
             xs=jnp.arange(config.NUM_EPOCHS),

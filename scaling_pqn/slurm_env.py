@@ -4,7 +4,9 @@ import os
 
 def get_gpus_per_task(tres_per_task: str) -> int:
     """Returns the number of GPUS per task from the SLURM env variables.
-
+    
+    >>> get_gpus_per_task('cpu=4,gres/gpu=1')
+    1
     >>> get_gpus_per_task('cpu:12,gres/gpu:1')
     1
     >>> get_gpus_per_task('cpu:48,gres/gpu:4')
@@ -19,10 +21,10 @@ def get_gpus_per_task(tres_per_task: str) -> int:
     # Example: 'cpu=48,gres/gpu=4' --> 4
     # Example: 'cpu=48,gres/gpu=h100:4' --> 4
     for part in tres_per_task.split(","):
-        res_type, _, res_count = part.partition(":")
+        sep = ":" if ":" in part else "="
+        res_type, _, res_count = part.partition(sep)
         if res_type == "gres/gpu":
-            gpus_per_task = int(res_count.rpartition(":")[-1])
-
+            gpus_per_task = int(res_count.rpartition(sep)[-1])
             assert gpus_per_task > 0
             return gpus_per_task
     raise NotImplementedError(f"Unknown tres_per_task format: {tres_per_task}")
