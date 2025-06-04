@@ -20,6 +20,7 @@ import jax.experimental.shard_map
 import jax.numpy as jnp
 import numpy as np
 import omegaconf
+import parallel_wandb
 import rich
 import rich.logging
 import rich.pretty
@@ -308,17 +309,32 @@ def run_multiple_seeds_in_grid_shard_map(
         config=config,
         mesh=mesh,
     )
-    run_fn = jax.vmap(run_fn, in_axes=(None, None, 0), axis_name="batch")
-    run_fn = jax.vmap(run_fn, in_axes=(0, 0, None), axis_name="seed")
+    run_fn = jax.vmap(run_fn, in_axes=(None, None, 0, None), axis_name="batch")
+    run_fn = jax.vmap(run_fn, in_axes=(0, 0, None, 0), axis_name="seed")
+
+    # Shard-map:
+    # results = jax.jit(
+    #     jax.experimental.shard_map.shard_map(
+    #         run_fn,
+    #         mesh=mesh,
+    #         in_specs=(
+    #             PartitionSpec("seed"),
+    #             PartitionSpec("seed"),
+    #             PartitionSpec("batch"),
+    #         ),
+    #         out_specs=PartitionSpec(),
+    #     )
+    # )(rngs, test_rngs, env_rngs)
 
     def _sharding(*spec: str | None) -> jax.NamedSharding:
         return jax.NamedSharding(mesh, PartitionSpec(*spec))
 
+    # Jit only:
     results = jax.jit(
         run_fn,
-        in_shardings=(_sharding("seed"), _sharding("seed"), _sharding("batch")),
+        in_shardings=(_sharding("seed"), _sharding("seed"), _sharding("batch"), _sharding()),
         out_shardings=_sharding(),
-    )(rngs, test_rngs, env_rngs)
+    )(rngs, test_rngs, env_rngs, jnp.arange(config.NUM_SEEDS))
     return results
 
 
@@ -713,6 +729,7 @@ def main_loop_jittable(
     rng: jax.Array,
     env_rngs: jax.Array,
     test_rng: jax.Array,
+    run_index: jax.Array,
     algo: Baseline,
     config: Config,
     wandb_run: Run | NestedSequence[Run],
@@ -784,25 +801,63 @@ def main_loop_jittable(
     # more overlap between training and logging
     # import rich.progress
     # import tqdm.rich
+    pbar = tqdm.tqdm(
+        range(current_iteration, total_iterations),
+        initial=current_iteration,
+        total=total_iterations,
+        disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
+        unit_scale=steps_per_iter,
+        unit="Environment steps",
+        desc=(
+            "Training..."
+            if config.NUM_SEEDS == 1
+            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
+        ),
+    )
 
     def iteration(
         runner_state_and_test_metrics: tuple[RunnerState, dict[str, jax.Array]],
         iteration: jax.Array,
+        run_index: jax.Array | None = None,
     ):
         runner_state, previous_test_metrics = runner_state_and_test_metrics
         runner_state, train_metrics = algo.update_step(runner_state, iteration)
+
+        def _evaluate(train_state: CustomTrainState, _prev_metrics: jax.Array):
+            current_timestep = train_state.timesteps
+            test_metrics = add_prefix("test/", algo.get_test_metrics(train_state, rng=test_rng))
+            parallel_wandb.wandb_log(
+                wandb_run, test_metrics, step=current_timestep, run_index=run_index
+            )
+            return test_metrics
+
         test_metrics = jax.lax.cond(
             iteration % test_interval == 0,
-            lambda train_state, _prev_metrics: add_prefix(
-                "test/", algo.get_test_metrics(train_state, rng=test_rng)
-            ),
+            _evaluate,
             lambda _train_state, prev_metrics: prev_metrics,
             runner_state.train_state,
             previous_test_metrics,
         )
-        jax.debug.print(
-            "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
+
+        def _udpate_pbar():
+            pbar.update()
+            return jnp.zeros((), dtype=jnp.int32)
+
+        jax.experimental.io_callback(lambda: _udpate_pbar, jax.ShapeDtypeStruct((), jnp.int32))
+
+        jax.lax.cond(
+            iteration % log_interval == 0,
+            lambda train_metrics, current_timestep: parallel_wandb.wandb_log(
+                wandb_run, train_metrics, step=current_timestep, run_index=run_index
+            ),
+            lambda train_metrics, _current_timestep: None,
+            train_metrics,
+            runner_state.train_state.timesteps,
         )
+
+        # jax.debug.print(
+        #     "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
+        # )
         # wandb_log(
         #     wandb_run,
         #     replicate(train_metrics, mesh=mesh),
@@ -811,7 +866,7 @@ def main_loop_jittable(
         return (runner_state, test_metrics), (train_metrics, test_metrics)
 
     (runner_state, final_test_metrics), (all_train_metrics, all_test_metrics) = jax.lax.scan(
-        iteration,
+        functools.partial(iteration, run_index=run_index),
         init=(runner_state, test_metrics),
         xs=jnp.arange(current_iteration, total_iterations),
         length=(total_iterations - current_iteration),
@@ -819,6 +874,7 @@ def main_loop_jittable(
     # todo: slice to get only the "new" test metrics with `jnp.arange(iters) % test_interval == 0`
     # test_metrics = get_test_metrics(runner_state.train_state, test_rng)
     jax.debug.print("Final test metrics: {}", final_test_metrics["test/returned_episode_returns"])
+    jax.experimental.io_callback(lambda: pbar.close(), ())
     return Results(
         runner_state=runner_state, test_metrics=all_test_metrics, train_metrics=all_train_metrics
     )
