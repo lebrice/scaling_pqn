@@ -815,6 +815,20 @@ def main_loop_jittable(
         ),
     )
 
+    def _update_pbar():
+        pbar.update()
+
+    def update_pbar():
+        jax.experimental.io_callback(_update_pbar, ())
+
+    def _evaluate(train_state: CustomTrainState, _prev_metrics: jax.Array):
+        current_timestep = train_state.timesteps
+        test_metrics = add_prefix("test/", algo.get_test_metrics(train_state, rng=test_rng))
+        parallel_wandb.wandb_log(
+            wandb_run, test_metrics, step=current_timestep, run_index=run_index
+        )
+        return test_metrics
+
     def iteration(
         runner_state_and_test_metrics: tuple[RunnerState, dict[str, jax.Array]],
         iteration: jax.Array,
@@ -823,14 +837,7 @@ def main_loop_jittable(
         runner_state, previous_test_metrics = runner_state_and_test_metrics
         runner_state, train_metrics = algo.update_step(runner_state, iteration)
 
-        def _evaluate(train_state: CustomTrainState, _prev_metrics: jax.Array):
-            current_timestep = train_state.timesteps
-            test_metrics = add_prefix("test/", algo.get_test_metrics(train_state, rng=test_rng))
-            parallel_wandb.wandb_log(
-                wandb_run, test_metrics, step=current_timestep, run_index=run_index
-            )
-            return test_metrics
-
+        # Evaluate and log new test metrics, or keep old ones.
         test_metrics = jax.lax.cond(
             iteration % test_interval == 0,
             _evaluate,
@@ -838,12 +845,6 @@ def main_loop_jittable(
             runner_state.train_state,
             previous_test_metrics,
         )
-
-        def _udpate_pbar():
-            pbar.update()
-            return jnp.zeros((), dtype=jnp.int32)
-
-        jax.experimental.io_callback(lambda: _udpate_pbar, jax.ShapeDtypeStruct((), jnp.int32))
 
         jax.lax.cond(
             iteration % log_interval == 0,
@@ -858,11 +859,9 @@ def main_loop_jittable(
         # jax.debug.print(
         #     "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
         # )
-        # wandb_log(
-        #     wandb_run,
-        #     replicate(train_metrics, mesh=mesh),
-        #     step=current_timestep,
-        # )
+
+        update_pbar()
+
         return (runner_state, test_metrics), (train_metrics, test_metrics)
 
     (runner_state, final_test_metrics), (all_train_metrics, all_test_metrics) = jax.lax.scan(
