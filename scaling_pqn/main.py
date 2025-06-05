@@ -9,7 +9,6 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-import chex
 import einops
 import hydra
 import hydra_zen
@@ -29,7 +28,7 @@ import tqdm
 import tqdm.rich
 import wandb
 import yaml
-from gymnax.environments.environment import Environment, EnvParams, EnvState, TEnvParams, TEnvState
+from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
 from hydra_plugins.auto_schema import auto_schema_plugin
 from jax.sharding import AxisType, PartitionSpec
 from matplotlib import pyplot as plt
@@ -39,15 +38,13 @@ from wandb.sdk.wandb_run import Run
 from scaling_pqn.baseline import (
     Baseline,
     CustomTrainState,
-    Metrics,
     Results,
     RunnerState,
-    Transition,
 )
 from scaling_pqn.config import Config
 from scaling_pqn.craftax_wrappers import LogEnvState
 from scaling_pqn.slurm_env import SlurmDistributedEnv
-from scaling_pqn.utils import add_prefix, first_val, replicate
+from scaling_pqn.utils import add_prefix, first_val
 from scaling_pqn.visualizer import Visualizer
 
 logger = logging.getLogger(__name__)
@@ -277,26 +274,20 @@ def run_multiple_seeds_in_grid_shard_map(
     # note: could be done differently: here the env rng is independent of `rng`.
     env_rngs = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
 
-    wandb_runs = [
-        wandb_init(
-            i=i,
-            # j=j,
-            config=config_dict
-            | {
-                "seed": seed,
-                "test_seed": test_seed,
-                "algo": (
-                    config_dict["algo"]
-                    | {  # Log the effective number of environments with data-parallelism turned on.
-                        "num_envs": algo.config.num_envs * config.data_parallel_devices,
-                        "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
-                    }
-                ),
-            },
-            mode=config.wandb_mode,
-        )
-        for i, (seed, test_seed) in enumerate(zip(seeds, test_seeds))
-    ]
+    wandb_runs = parallel_wandb.wandb_init(
+        {"config": {"seed": seeds, "test_seeds": test_seeds}},
+        config=config_dict
+        | {
+            "algo": (
+                config_dict["algo"]
+                | {  # Log the effective number of environments with data-parallelism turned on.
+                    "num_envs": algo.config.num_envs * config.data_parallel_devices,
+                    "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
+                }
+            ),
+        },
+        mode=config.wandb_mode,
+    )
 
     run_fn = functools.partial(
         main_loop_jittable,
