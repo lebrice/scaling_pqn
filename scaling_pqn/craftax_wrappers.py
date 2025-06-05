@@ -139,10 +139,11 @@ def _unwrap_with_attr(obj_wrapper: Any, attribute: str) -> Any:
     return obj_wrapper
 
 
+SpaceType = TypeVar("SpaceType", bound=gymnax.environments.spaces.Space)
+
+
 @functools.singledispatch
-def _batch_space[SpaceType: gymnax.environments.spaces.Space](
-    space: SpaceType, num_envs: int
-) -> SpaceType:
+def _batch_space(space: SpaceType, num_envs: int) -> SpaceType:
     raise NotImplementedError(f"Unsupported space type: {type(space)}")
 
 

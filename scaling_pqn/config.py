@@ -1,6 +1,6 @@
 import dataclasses
 import functools
-from typing import Literal
+from typing import Generic, Literal
 
 from gymnax import EnvState
 from gymnax.environments.environment import Environment, EnvParams
@@ -19,7 +19,7 @@ Algo = TypeVar("Algo", bound=Baseline, default=Baseline)
 # TODO: this doesn't actually have to be registered or have static annotation, every field will be static.
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class Config[Algo: Baseline]:
+class Config(Generic[Algo]):
     algo: functools.partial[Algo]
 
     env: Environment[EnvState, EnvParams]

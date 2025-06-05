@@ -9,8 +9,8 @@ import numpy as np
 from flax import struct
 from packaging import version
 
-is_legacy_gym = version.parse(gym.__version__) < version.parse("0.26.0")
-assert is_legacy_gym, "Current version supports only gym<=0.23.1"
+# is_legacy_gym = version.parse(gym.__version__) < version.parse("0.26.0")
+# assert is_legacy_gym, "Current version supports only gym<=0.23.1"
 
 # (random,human)
 ATARI_SCORES = {

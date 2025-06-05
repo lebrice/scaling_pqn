@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.training.train_state import TrainState
 from gymnax import EnvParams, EnvState
-from gymnax.environments.environment import Environment
+from gymnax.environments.environment import Environment, TEnvParams
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper
 from scaling_pqn.networks.layers import BatchRenorm
@@ -70,9 +70,7 @@ class ScannedRNN(nn.Module):
         )
 
 
-def get_action_dims[TEnvParams: EnvParams](
-    env: Environment[EnvState, TEnvParams], env_params: TEnvParams
-) -> int:
+def get_action_dims(env: Environment[EnvState, TEnvParams], env_params: TEnvParams) -> int:
     return env.action_space(env_params).n
 
 

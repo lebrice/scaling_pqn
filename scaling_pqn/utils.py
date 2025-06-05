@@ -4,7 +4,7 @@ import os
 import typing
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, ParamSpec, TypeVar, overload
 
 import chex
 import hydra
@@ -20,12 +20,16 @@ from omegaconf import DictConfig
 from safetensors.flax import load_file, save_file
 from xtils.jitpp import Static, is_annotated_static
 
+
 AxisName = Hashable
 
 SCRATCH = Path(os.environ["SCRATCH"]) if "SCRATCH" in os.environ else None
+T = TypeVar("T")
+P = ParamSpec("P")
+OutT = TypeVar("OutT")
 
 
-def replicate[T](value: T, mesh: Mesh) -> T:
+def replicate(value: T, mesh: Mesh) -> T:
     # mesh = jax.sharding.get_abstract_mesh()
     # if mesh is None or mesh.size == 1:
     #     return value
@@ -40,7 +44,7 @@ def replicate[T](value: T, mesh: Mesh) -> T:
     )(value)
 
 
-def vmap_positionals[**P, OutT](
+def vmap_positionals(
     fn: Callable[P, OutT],
     in_axes: int | None | Sequence[Any] = 0,
     out_axes: Any = 0,
@@ -64,11 +68,11 @@ def vmap_positionals[**P, OutT](
 
 
 @typing.dataclass_transform(frozen_default=True, kw_only_default=True)
-def dataclass[T](dataclass_type: type[T]) -> type[T]:
+def dataclass(dataclass_type: type[T]) -> type[T]:
     return register_dataclass(dataclasses.dataclass(frozen=True, kw_only=True)(dataclass_type))
 
 
-def register_dataclass[T](dataclass_type: type[T]) -> type[T]:
+def register_dataclass(dataclass_type: type[T]) -> type[T]:
     """Modification to `jax.tree_util.register_dataclass` to detect static fields via annotations.
 
     ## Example
@@ -132,12 +136,13 @@ def in_shard_map_context() -> bool:
     return get_abstract_mesh() != AbstractMesh((), axis_names=(), axis_types=())
 
 
+Carry = TypeVar("Carry")
+In = TypeVar("In", bound=int | jax.Array | tuple[int | jax.Array, ...])
+Out = TypeVar("Out")
+
+
 # @jit
-def scan_with_progress[
-    Carry,
-    In: int | jax.Array | tuple[int | jax.Array, ...],
-    Out,
-](
+def scan_with_progress(
     fn: Static[Callable[[Carry, In], tuple[Carry, Out]]],
     init: Carry,
     xs: In,
@@ -256,11 +261,11 @@ def get_mesh_axis_size(axis_name: str, mesh: Mesh | AbstractMesh | None = None) 
 
 class MappingMixin:
     @overload
-    def get[T](self, key: str) -> Any: ...
+    def get(self, key: str) -> Any: ...
 
     @overload
-    def get[T](self, key: str, default: T) -> T: ...
-    def get[T](
+    def get(self, key: str, default: T) -> T: ...
+    def get(
         self, key: str, default: T | dataclasses._MISSING_TYPE = dataclasses.MISSING
     ) -> T | Any:
         if default is dataclasses.MISSING:
@@ -334,6 +339,6 @@ def first_val(v: int | jax.Array):
     return v.flatten()[0].item()
 
 
-def add_prefix[T](prefix: str, d: Mapping[str, T]) -> dict[str, T]:
+def add_prefix(prefix: str, d: Mapping[str, T]) -> dict[str, T]:
     """Add a prefix to all keys in a dictionary."""
     return {f"{prefix}{k}": v for k, v in d.items()}
