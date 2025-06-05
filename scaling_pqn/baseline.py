@@ -189,7 +189,7 @@ class AlgoConfig:
 
     test_interval: float
     max_grad_norm: float
-    lambda: float
+    lamda: float
     gamma: float
 
     # Fields specificic to this file (compared to pqn_gymnax)
@@ -1006,7 +1006,7 @@ class Baseline:
             lambda_returns, next_q = lambda_returns_and_next_q
             target_bootstrap = reward + config.gamma * (1 - done) * next_q
             delta = lambda_returns - next_q
-            lambda_returns = target_bootstrap + config.gamma * config.lambda * delta
+            lambda_returns = target_bootstrap + config.gamma * config.lamda * delta
             lambda_returns = (1 - done) * lambda_returns + done * reward
             next_q = jnp.max(q, axis=-1)
             return (lambda_returns, next_q), lambda_returns

@@ -21,7 +21,7 @@ max_grad_norm: 10
 lr_linear_decay: True
 rew_scale: 0.1
 gamma: 0.99
-lambda: 0.95
+lamda: 0.95
 
 # env specific
 # env_name: "CartPole-v1" # should work also for Acrobot-v1 but might need some tuning

@@ -29,7 +29,7 @@ max_grad_norm: 0.5
 lr_linear_decay: True
 rew_scale: 1.
 gamma: 0.99
-lambda: 0.5
+lamda: 0.5
 
 # env specific
 use_optimistic_resets: True
