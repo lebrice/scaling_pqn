@@ -49,7 +49,6 @@ from scaling_pqn.craftax_wrappers import LogEnvState
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import add_prefix, first_val, replicate
 from scaling_pqn.visualizer import Visualizer
-from scaling_pqn.wandb_logging import map_fn_and_log_to_wandb, wandb_init, wandb_log
 
 logger = logging.getLogger(__name__)
 
