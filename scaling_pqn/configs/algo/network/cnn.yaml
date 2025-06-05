@@ -1,0 +1,9 @@
+# network = QNetwork(
+#     action_dim=env.single_action_space.n,
+#     norm_type=config["NORM_TYPE"],
+#     norm_input=config.get("NORM_INPUT", False),
+# )
+_target_: scaling_pqn.networks.cnn.CnnQNetwork
+_partial_: true
+action_dim: ???
+norm_type: "layer_norm" # layer_norm or batch_norm

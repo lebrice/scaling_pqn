@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import ParamSpec, TypeAlias, TypeVar
 
 import einops
 import hydra
@@ -50,6 +51,7 @@ from scaling_pqn.visualizer import Visualizer
 logger = logging.getLogger(__name__)
 
 # So that we can see how much memory we actually are using in wandb.
+# Also, we could potentially run more than one task per GPU with slurm's --ntasks-per-gpu flag.
 # TODO: Check the performance impact of this, and maybe only set this to False when using wandb.
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 
@@ -60,7 +62,10 @@ omegaconf.OmegaConf.register_new_resolver("not", lambda v: not bool(v), replace=
 omegaconf.OmegaConf.register_new_resolver("max", max, replace=True)
 omegaconf.OmegaConf.register_new_resolver("bool", bool, replace=True)
 
-type NestedSequence[T] = Sequence[T | NestedSequence[T]]
+T = TypeVar("T")
+P = ParamSpec("P")
+OutT = ParamSpec("OutT")
+NestedSequence: TypeAlias = Sequence[T | "NestedSequence[T]"]
 
 
 # Trying to use this to cut down the time to jit the training function (current ~5 minutes)
@@ -584,12 +589,12 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     )
 
 
-def rearrange[T](v: T, pattern: str, **kwargs) -> T:
+def rearrange(v: T, pattern: str, **kwargs) -> T:
     """einops.rearrange applicable to pytrees (as well as tensors)."""
     return jax.tree.map(functools.partial(einops.rearrange, pattern=pattern, **kwargs), v)
 
 
-def time_fn[**P, OutT](fn: Callable[P, OutT], desc: str = ""):
+def time_fn(fn: Callable[P, OutT], desc: str = ""):
     desc = desc or fn.__name__
 
     @functools.wraps(fn)

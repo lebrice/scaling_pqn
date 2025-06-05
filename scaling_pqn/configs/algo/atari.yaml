@@ -1,0 +1,17 @@
+defaults:
+  - baseline
+
+total_timesteps: 5e7 # with 4 frame skip correpsnds to 200m frames
+total_timesteps_decay: 5e7 # will be used for decay functions (epsilon and lr)
+num_envs: 128 # parallel environments
+num_steps: 32 # steps per environment in each update
+eps_start: 1.
+eps_finish: 0.001
+eps_decay: 0.1 # ratio of total updates
+num_epochs: 2 # number of epochs per update
+num_minibatches: 32 # minibatches per epoch
+lr: 0.00025
+max_grad_norm: 10
+lr_linear_decay: false
+gamma: 0.99
+lamda: 0.65

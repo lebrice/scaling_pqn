@@ -7,7 +7,7 @@ import sys
 import typing
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Self, TypedDict
+from typing import Any, Generic, Self, TypedDict, TypeVar
 
 import chex
 import flax
@@ -16,7 +16,6 @@ import flax.linen
 import flax.struct
 import gymnax
 import gymnax.environments.spaces
-import hydra
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -39,7 +38,6 @@ from scaling_pqn.craftax_wrappers import (
     LogWrapper,
     OptimisticResetVecEnvWrapper,
 )
-from scaling_pqn.networks.network import NetworkOutput
 from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
 from scaling_pqn.utils import get_mesh_axis_size, register_dataclass, scan_with_progress
 
@@ -69,9 +67,12 @@ class Transition:
     q_vals: jax.Array
 
 
+NetworkOutputT = TypeVar("NetworkOutputT")
+
+
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class StepData[NetworkOutputT]:
+class StepData(Generic[NetworkOutputT]):
     # todo: could be put into a sub-dataclass for the network outputs or similar.
     obs: jax.Array
     env_state: EnvState
@@ -83,7 +84,7 @@ class StepData[NetworkOutputT]:
 
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class FullTransition[NetworkOutputT]:
+class FullTransition(Generic[NetworkOutputT]):
     before: StepData[NetworkOutputT]
     after: StepData[NetworkOutputT]
     reward: jax.Array
@@ -1281,7 +1282,7 @@ class Baseline:
         return transitions, env_states, infos
 
 
-def render_episode[NetworkOutputT: NetworkOutput, TEnvParams: EnvParams](
+def render_episode(
     actor: Callable[
         [jax.Array, jax.Array, NetworkOutputT, chex.PRNGKey], tuple[jax.Array, NetworkOutputT]
     ],
@@ -1321,14 +1322,3 @@ def render_episode[NetworkOutputT: NetworkOutput, TEnvParams: EnvParams](
     with contextlib.redirect_stderr(None):
         vis.animate(str(gif_path))
     plt.close(vis.fig)
-
-
-def foo(a: int):
-    assert isinstance(a, str)
-    print(a)
-
-
-if __name__ == "__main__":
-    from scaling_pqn.main import main
-
-    hydra.main(config_path="./configs", config_name="config")(main.__wrapped__)()
