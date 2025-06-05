@@ -59,7 +59,7 @@ def overrides(
 ):
     # The 'param' attribute on the request fixture is only set when using parametrize with indirect=True.
     default_overrides = [f"algo={algo_config}"] if algo_config else []
-    default_overrides += ["WANDB_MODE=disabled"]
+    default_overrides += ["wandb_mode=disabled"]
     overrides_list_or_str: str | list[str] = getattr(request, "param", default_overrides)
     if isinstance(overrides_list_or_str, str):
         return shlex.split(overrides_list_or_str)

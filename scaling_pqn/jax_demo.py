@@ -42,13 +42,13 @@ def single_run(algo: Baseline, config: Config, config_dict: dict):
             static_argnames=("env", "env_params", "num_steps", "num_envs", "use_train_wrappers"),
         )
 
-    test_seed = config.SEED + 123
-    rng = jax.random.key(config.SEED)
+    test_seed = config.seed + 123
+    rng = jax.random.key(config.seed)
     test_rng = jax.random.key(test_seed)
 
     wandb_run = wandb_init(
-        config=config_dict | {"seed": config.SEED, "test_seed": test_seed},
-        mode=config.WANDB_MODE,
+        config=config_dict | {"seed": config.seed, "test_seed": test_seed},
+        mode=config.wandb_mode,
     )
     from scaling_pqn.main import main_loop
 
@@ -95,14 +95,14 @@ def run_multiple_seeds_vmap(
             static_argnames=("env", "num_steps", "num_envs", "use_train_wrappers"),
         )
 
-    seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
-    test_seed = config.SEED + 123
+    seeds = config.seed + jnp.arange(config.num_seeds)
+    test_seed = config.seed + 123
 
     wandb_runs = [
         wandb_init(
             i=i,
             config=config_dict | {"seed": seed_i, "test_seed": test_seed},
-            mode=config.WANDB_MODE,
+            mode=config.wandb_mode,
         )
         for i, seed_i in enumerate(seeds)
     ]
@@ -123,7 +123,7 @@ def run_multiple_seeds_vmap(
         rng=rngs,
         test_rng=test_rng,
     )
-    return [jax.tree.map(operator.itemgetter(i), stacked_results) for i in range(config.NUM_SEEDS)]
+    return [jax.tree.map(operator.itemgetter(i), stacked_results) for i in range(config.num_seeds)]
 
 
 def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict) -> list[Results]:
@@ -136,12 +136,12 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     assert jax.process_index() == 0 and jax.process_count() == 1
 
     num_devices = jax.device_count()
-    seeds_per_device = config.NUM_SEEDS // jax.device_count()
+    seeds_per_device = config.num_seeds // jax.device_count()
     assert seeds_per_device >= 1
     logger.info(f"Running multiple seeds in a {num_devices} x {seeds_per_device} grid.")
     assert config.data_parallel_devices == 1
-    assert config.NUM_SEEDS % num_devices == 0, (
-        f"Can't distribute seeds between gpus: {config.NUM_SEEDS=} is not divisible by {jax.device_count()=}"
+    assert config.num_seeds % num_devices == 0, (
+        f"Can't distribute seeds between gpus: {config.num_seeds=} is not divisible by {jax.device_count()=}"
     )
 
     # Vmap to run multiple seeds in parallel on each device
@@ -167,9 +167,9 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
     if not config.jit:
         logger.warning(f"Ignoring {config.jit=} because jax.pmap already jits the functions.")
 
-    seeds = (config.SEED + jnp.arange(config.NUM_SEEDS)).reshape((num_devices, seeds_per_device))
+    seeds = (config.seed + jnp.arange(config.num_seeds)).reshape((num_devices, seeds_per_device))
     # Use the same test seed for the evaluation across all runs.
-    test_seed = config.SEED + 123
+    test_seed = config.seed + 123
     logger.info(f"Seeds in each device: {seeds}")
 
     wandb_runs_grid = [
@@ -178,7 +178,7 @@ def run_multiple_seeds_in_grid(algo: Baseline, config: Config, config_dict: dict
                 i=i,
                 j=j,
                 config=config_dict | {"seed": seed, "test_seed": test_seed},
-                mode=config.WANDB_MODE,
+                mode=config.wandb_mode,
             )
             for j, seed in enumerate(device_seeds)
         ]
@@ -211,7 +211,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
     mesh = jax.make_mesh((jax.device_count(),), ("batch",), axis_types=(AxisType.Explicit,))
     logger.info(f"Running a single seed across a mesh devices of size {mesh.shape}.")
     # divide the number of environments per device and re-wrap the environments? OR,
-    # assume that the algo.config.NUM_ENVS is intended to be the number of environment
+    # assume that the algo.config.num_envs is intended to be the number of environment
     # on each device, and then we would need to multiply stuff when logging things to wandb.
     # algo = algo.adapt_for_data_parallelism(data_parallel_devices=mesh.size)
     runner_state_partitionspec = RunnerState(
@@ -313,9 +313,9 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         #     test_rngs,
         #     env=algo.base_test_env,
         #     env_params=algo.base_test_env_params,
-        #     num_envs=algo.config.TEST_NUM_ENVS,
-        #     num_steps=algo.config.TEST_NUM_STEPS,
-        #     epsilon=algo.config.EPS_TEST,
+        #     num_envs=algo.config.test_num_envs,
+        #     num_steps=algo.config.test_num_steps,
+        #     epsilon=algo.config.eps_test,
         #     use_train_wrappers=False,
         # )
         # return jax.lax.pmean(
@@ -363,7 +363,7 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         )
         get_test_metrics = jax.jit(get_test_metrics)
 
-    seed = config.SEED
+    seed = config.seed
     test_seed = seed + 123
 
     rng = jax.random.key(seed)
@@ -373,18 +373,18 @@ def single_data_parallel_run_shard_map(algo: Baseline, config: Config, config_di
         config=(
             config_dict
             | {
-                "seed": config.SEED,
+                "seed": config.seed,
                 "test_seed": test_seed,
                 "algo": (
                     config_dict["algo"]
                     | {  # Log the effective number of environments with data-parallelism turned on.
-                        "NUM_ENVS": algo.config.NUM_ENVS * config.data_parallel_devices,
-                        "TEST_NUM_ENVS": algo.config.TEST_NUM_ENVS * config.data_parallel_devices,
+                        "num_envs": algo.config.num_envs * config.data_parallel_devices,
+                        "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
                     }
                 ),
             }
         ),
-        mode=config.WANDB_MODE,
+        mode=config.wandb_mode,
     )
 
     from scaling_pqn.main import main_loop

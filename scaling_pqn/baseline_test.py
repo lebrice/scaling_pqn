@@ -6,7 +6,6 @@ import chex
 import hydra
 import jax
 import jax.numpy as jnp
-import omegaconf
 import pytest
 from hydra import compose, initialize
 from jax import Array
@@ -36,12 +35,12 @@ class FakeBaseline(Baseline):
             "returned_episode": jnp.ones(1),
             "returned_episode_lengths": jax.random.randint(
                 rng_a,
-                shape=(self.config.TEST_NUM_ENVS,),
+                shape=(self.config.test_num_envs,),
                 minval=1,
-                maxval=self.config.TEST_NUM_STEPS,
+                maxval=self.config.test_num_steps,
             ).mean(),
             "returned_episode_returns": jax.random.uniform(
-                rng_b, shape=(self.config.TEST_NUM_ENVS,)
+                rng_b, shape=(self.config.test_num_envs,)
             ).mean(),
         }
 
@@ -49,7 +48,7 @@ class FakeBaseline(Baseline):
         self, runner_state: RunnerState, _unused_update_index: Array
     ) -> tuple[RunnerState, Metrics]:
         steps_per_iter = (
-            self.config.NUM_ENVS * self.config.NUM_STEPS * (get_mesh_axis_size("batch") or 1)
+            self.config.num_envs * self.config.num_steps * (get_mesh_axis_size("batch") or 1)
         )
         runner_state = dataclasses.replace(
             runner_state,
@@ -76,8 +75,8 @@ class FakeBaselineConfig(AlgoConfig): ...
 @pytest.mark.parametrize(
     overrides.__name__,
     [
-        "algo.NUM_ENVS=10 algo.NUM_STEPS=10 algo.TEST_NUM_ENVS=10 algo.TEST_NUM_STEPS=10 algo.NUM_MINIBATCHES=2 algo.TOTAL_TIMESTEPS=100",
-        # "NUM_ENVS=128 NUM_STEPS=100 TOTAL_TIMESTEPS=10_000",
+        "algo.num_envs=10 algo.num_steps=10 algo.test_num_envs=10 algo.test_num_steps=10 algo.num_minibatches=2 algo.total_timesteps=100",
+        # "num_envs=128 num_steps=100 total_timesteps=10_000",
     ],
     indirect=True,
 )
@@ -103,7 +102,7 @@ class TestBaseline:
         jit: bool,
     ):
         t0 = time.time()
-        results = run(config_dict | {"SEED": seed, "jit": jit})
+        results = run(config_dict | {"seed": seed, "jit": jit})
         results = jax.block_until_ready(results)
         print(f"Took {time.time() - t0} seconds to run.")
 

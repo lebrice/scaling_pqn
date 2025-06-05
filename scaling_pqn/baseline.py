@@ -165,67 +165,67 @@ class Results(TypedDict):
 class AlgoConfig:
     network: Static[flax.linen.Module]
 
-    TOTAL_TIMESTEPS: Static[int | float]
+    total_timesteps: Static[int | float]
     # TODO: Actually get only the base train and test envs (and params) and let the algo create the wrappers.
     # TODO: Also leave the config entries for the wrappers in the algo.
-    NUM_ENVS: Static[PositiveInt]
-    NUM_STEPS: Static[PositiveInt]
-    TEST_NUM_ENVS: Static[int]
-    TEST_NUM_STEPS: int
+    num_envs: Static[PositiveInt]
+    num_steps: Static[PositiveInt]
+    test_num_envs: Static[int]
+    test_num_steps: int
 
-    NUM_MINIBATCHES: Static[int]
-    NUM_EPOCHS: Static[int]
+    num_minibatches: Static[int]
+    num_epochs: Static[int]
 
-    TOTAL_TIMESTEPS_DECAY: Static[PositiveInt | PositiveFloat]
+    total_timesteps_decay: Static[PositiveInt | PositiveFloat]
     """Total number of timesteps used for decay functions."""
 
-    EPS_START: float
-    EPS_FINISH: float
-    EPS_DECAY: Static[float]
-    EPS_TEST: float
-    LR: float
-    # NORM_TYPE: Static[Literal["layer_norm", "batch_norm"] | None]
-    # NORM_INPUT: bool
+    eps_start: float
+    eps_finish: float
+    eps_decay: Static[float]
+    eps_test: float
+    lr: float
+    # norm_type: Static[Literal["layer_norm", "batch_norm"] | None]
+    # norm_input: bool
 
-    TEST_INTERVAL: float
-    MAX_GRAD_NORM: float
-    LAMBDA: float
-    GAMMA: float
+    test_interval: float
+    max_grad_norm: float
+    lambda: float
+    gamma: float
 
     # Fields specificic to this file (compared to pqn_gymnax)
-    USE_OPTIMISTIC_RESETS: Static[bool]
-    MEMORY_WINDOW: Static[int]
+    use_optimistic_resets: Static[bool]
+    memory_window: Static[int]
 
-    OPTIMISTIC_RESET_RATIO: int
+    optimistic_reset_ratio: int
 
-    REW_SCALE: float = 1.0
+    rew_scale: float = 1.0
     # network options:
-    HIDDEN_SIZE: int = 128
-    NUM_LAYERS: int = 2
-    NUM_RNN_LAYERS: int = 1
-    NORM_INPUT: bool = False
-    ADD_LAST_ACTION: bool = False
+    hidden_size: int = 128
+    num_layers: int = 2
+    num_rnn_layers: int = 1
+    norm_input: bool = False
+    add_last_action: bool = False
 
-    LR_LINEAR_DECAY: Static[bool] = False
-    LOG_ACHIEVEMENTS: Static[bool] = False
-    TEST_DURING_TRAINING: Static[bool] = False
+    lr_linear_decay: Static[bool] = False
+    log_achievements: Static[bool] = False
+    test_during_training: Static[bool] = False
 
     def __post_init__(self):
-        assert (self.NUM_STEPS * self.NUM_ENVS) % self.NUM_MINIBATCHES == 0, (
-            "NUM_MINIBATCHES must divide NUM_STEPS*NUM_ENVS"
+        assert (self.num_steps * self.num_envs) % self.num_minibatches == 0, (
+            "num_minibatches must divide num_steps*num_envs"
         )
 
     @property
     def NUM_UPDATES(self) -> int:
         # NOTE: slightly different from the original that does a // b // c
-        return int(self.TOTAL_TIMESTEPS // (self.NUM_ENVS * self.NUM_STEPS))
+        return int(self.total_timesteps // (self.num_envs * self.num_steps))
 
     @property
     def NUM_UPDATES_DECAY(self) -> int:
-        return int(self.TOTAL_TIMESTEPS_DECAY // (self.NUM_ENVS * self.NUM_STEPS))
+        return int(self.total_timesteps_decay // (self.num_envs * self.num_steps))
 
     # def adjust_for_data_parallelism(self, data_parallel_devices: int) -> Self:
-    #     # IDEA: This method could be used to divide the NUM_ENVS, num_updates, or similar, to account for
+    #     # IDEA: This method could be used to divide the num_envs, num_updates, or similar, to account for
     #     # the fact that the update_step and initial_state are sharded across `data_parallel_devices`.
 
     def get_global_config_for_logging(self, data_parallel_devices: int) -> Self:
@@ -236,8 +236,8 @@ class AlgoConfig:
         # TODO: Do we want to change the learning rate or something?
         return dataclasses.replace(
             self,
-            NUM_ENVS=self.NUM_ENVS * data_parallel_devices,
-            TEST_NUM_ENVS=self.TEST_NUM_ENVS * data_parallel_devices,
+            num_envs=self.num_envs * data_parallel_devices,
+            test_num_envs=self.test_num_envs * data_parallel_devices,
         )
 
 
@@ -282,7 +282,7 @@ class Baseline:
             config = dataclasses.replace(config, **kwargs)
         assert isinstance(config, AlgoConfig)
 
-        # num_updates_decay = int(TOTAL_TIMESTEPS_DECAY) // (config.NUM_ENVS * config.NUM_STEPS)
+        # num_updates_decay = int(total_timesteps_decay) // (config.num_envs * config.num_steps)
         train_env = cls.wrap_env(env=env, env_params=env_params, train=True, config=config)
         train_env_params = env_params  # those don't change.
 
@@ -297,21 +297,21 @@ class Baseline:
         network = cls.make_network(env=env, env_params=env_params, config=config)
 
         eps_scheduler = optax.linear_schedule(
-            init_value=config.EPS_START,
-            end_value=config.EPS_FINISH,
-            transition_steps=int(config.NUM_UPDATES_DECAY * config.EPS_DECAY),
+            init_value=config.eps_start,
+            end_value=config.eps_finish,
+            transition_steps=int(config.NUM_UPDATES_DECAY * config.eps_decay),
         )
 
         lr = (
             optax.linear_schedule(
-                init_value=config.LR,
+                init_value=config.lr,
                 end_value=1e-20,
                 transition_steps=(
-                    config.NUM_UPDATES_DECAY * config.NUM_MINIBATCHES * config.NUM_EPOCHS
+                    config.NUM_UPDATES_DECAY * config.num_minibatches * config.num_epochs
                 ),
             )
-            if config.LR_LINEAR_DECAY
-            else config.LR
+            if config.lr_linear_decay
+            else config.lr
         )
 
         return cls(
@@ -333,13 +333,13 @@ class Baseline:
         """Adapt the algo for data-parallellism.
 
         Assuming that the current config is the "global" config (with data parallelism turned on),
-        this returns the same algo, but with some config entries changed (NUM_ENVS, TEST_NUM_ENVS,
+        this returns the same algo, but with some config entries changed (num_envs, test_num_envs,
         etc).
         """
         new_config = dataclasses.replace(
             self.config,
-            NUM_ENVS=self.config.NUM_ENVS // data_parallel_devices,
-            TEST_NUM_ENVS=self.config.TEST_NUM_ENVS // data_parallel_devices,
+            num_envs=self.config.num_envs // data_parallel_devices,
+            test_num_envs=self.config.test_num_envs // data_parallel_devices,
         )
         train_env, train_env_params, test_env, test_env_params = self.wrap_envs(
             env=self.env,
@@ -378,25 +378,25 @@ class Baseline:
         test_env = LogWrapper(base_test_env)
         test_env_params = base_test_env_params
 
-        if config.USE_OPTIMISTIC_RESETS:
+        if config.use_optimistic_resets:
             train_env = OptimisticResetVecEnvWrapper(
                 train_env,
-                num_envs=config.NUM_ENVS,
-                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS),
+                num_envs=config.num_envs,
+                reset_ratio=min(config.optimistic_reset_ratio, config.num_envs),
             )
             # TODO: How could we POSSIBLY want this optimistic reset during evaluation? Doesn't it make no sense?
             test_env = OptimisticResetVecEnvWrapper(
                 test_env,
-                num_envs=config.TEST_NUM_ENVS,
-                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, config.TEST_NUM_ENVS),
+                num_envs=config.test_num_envs,
+                reset_ratio=min(config.optimistic_reset_ratio, config.test_num_envs),
             )
             # FIXME: We definitely should be using full-length episodes for evaluation:
-            # test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
+            # test_env = BatchEnvWrapper(test_env, num_envs=config.test_num_envs)
         else:
             # NOTE: If we didn't change the `auto_reset` argument to `make_craftax_env_from_name`, we would have to use this:
             # env = AutoResetEnvWrapper(env)
-            train_env = BatchEnvWrapper(train_env, num_envs=config.NUM_ENVS)
-            test_env = BatchEnvWrapper(test_env, num_envs=config.TEST_NUM_ENVS)
+            train_env = BatchEnvWrapper(train_env, num_envs=config.num_envs)
+            test_env = BatchEnvWrapper(test_env, num_envs=config.test_num_envs)
         return train_env, train_env_params, test_env, test_env_params
 
     @classmethod
@@ -408,12 +408,12 @@ class Baseline:
         config: AlgoConfig,
     ) -> tuple[BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams], TEnvParams]:
         logenv = LogWrapper(env)
-        num_envs = config.NUM_ENVS if train else config.TEST_NUM_ENVS
-        if config.USE_OPTIMISTIC_RESETS:
+        num_envs = config.num_envs if train else config.test_num_envs
+        if config.use_optimistic_resets:
             vecenv = OptimisticResetVecEnvWrapper(
                 logenv,
                 num_envs=num_envs,
-                reset_ratio=min(config.OPTIMISTIC_RESET_RATIO, num_envs),
+                reset_ratio=min(config.optimistic_reset_ratio, num_envs),
             )
         else:
             vecenv = BatchEnvWrapper(logenv, num_envs=num_envs)
@@ -437,12 +437,12 @@ class Baseline:
         network = config.network(action_dim=action_dim)
         # return RNNQNetwork(
         #     action_dim=env.action_space(env_params).n,
-        #     hidden_size=config.HIDDEN_SIZE,
-        #     num_layers=config.NUM_LAYERS,
-        #     num_rnn_layers=config.NUM_RNN_LAYERS,
-        #     norm_type=config.NORM_TYPE,
-        #     norm_input=config.NORM_INPUT,
-        #     add_last_action=config.ADD_LAST_ACTION,
+        #     hidden_size=config.hidden_size,
+        #     num_layers=config.num_layers,
+        #     num_rnn_layers=config.num_rnn_layers,
+        #     norm_type=config.norm_type,
+        #     norm_input=config.norm_input,
+        #     add_last_action=config.add_last_action,
         # )
         return network
 
@@ -459,7 +459,7 @@ class Baseline:
             self.initial_state(rng, env_rng=rng) if runner_state is None else runner_state
         )
 
-        env_steps_per_update_step = self.config.NUM_ENVS * self.config.NUM_STEPS
+        env_steps_per_update_step = self.config.num_envs * self.config.num_steps
         # if get_mesh_axis_size("batch"):
         # Use psum to get the total value (could also just multiply by the value, but eh)
         env_steps_per_update_step = jax.lax.psum(env_steps_per_update_step, axis_name="batch")
@@ -467,7 +467,7 @@ class Baseline:
         current_update = runner_state.train_state.timesteps // env_steps_per_update_step
         # todo: should we shard_map here instead of around `train`?
         # Perhaps we'd get the progress bar and wandb logging to work then, no?
-        total_updates = int(self.config.TOTAL_TIMESTEPS // env_steps_per_update_step)
+        total_updates = int(self.config.total_timesteps // env_steps_per_update_step)
         runner_state, train_metrics = scan_with_progress(
             self.update_step,
             init=runner_state,
@@ -539,7 +539,7 @@ class Baseline:
         #     epsilon=1.0,  # random actions
         #     env=self.train_env,
         #     env_params=self.train_env_params,
-        #     reward_scale=self.config.REW_SCALE,
+        #     reward_scale=self.config.rew_scale,
         # )
 
         (expl_state, env_rng_after_exploration), (memory_transitions, _infos) = jax.lax.scan(
@@ -550,11 +550,11 @@ class Baseline:
                 epsilon=1.0,  # random actions
                 env=self.train_env,
                 env_params=self.train_env_params,
-                reward_scale=self.config.REW_SCALE,
+                reward_scale=self.config.rew_scale,
             ),
             init=(expl_state, initial_buffer_key),
-            xs=jnp.arange(config.MEMORY_WINDOW),
-            length=(config.MEMORY_WINDOW),
+            xs=jnp.arange(config.memory_window),
+            length=(config.memory_window),
             # desc="Collecting initial random transitions",
             # disable=not (jax.process_index() == 0 and sys.stdout.isatty()),
             # unit_scale=env_steps_per_loop_iteration,
@@ -576,7 +576,7 @@ class Baseline:
         # TODO: If we want to be really precise with the number of environment steps used,
         # The number of environment steps taken at this point isn't zero!
         # train_state = dataclasses.replace(
-        #     train_state, timesteps=config.NUM_STEPS + config.MEMORY_WINDOW
+        #     train_state, timesteps=config.num_steps + config.memory_window
         # )
 
         return RunnerState(
@@ -609,14 +609,14 @@ class Baseline:
         #     rng,
         #     # env=self.base_test_env,
         #     # env_params=self.base_test_env_params,
-        #     # num_envs=config.TEST_NUM_ENVS,
-        #     # num_steps=config.TEST_NUM_STEPS,
+        #     # num_envs=config.test_num_envs,
+        #     # num_steps=config.test_num_steps,
         # )
 
         # init_obs, env_state = test_env.reset(_rng, env_params)
-        # init_done = jnp.zeros((config.TEST_NUM_ENVS), dtype=bool)
-        # init_action = jnp.zeros((config.TEST_NUM_ENVS), dtype=int)
-        # init_hs = network.initialize_carry(config.TEST_NUM_ENVS)  # (n_envs, hs_size)
+        # init_done = jnp.zeros((config.test_num_envs), dtype=bool)
+        # init_action = jnp.zeros((config.test_num_envs), dtype=int)
+        # init_hs = network.initialize_carry(config.test_num_envs)  # (n_envs, hs_size)
 
         expl_state = ExplorationState.init(
             env_key=env_key,
@@ -634,12 +634,12 @@ class Baseline:
                 train_state=train_state,
                 env=self.test_env,
                 env_params=self.test_env_params,
-                epsilon=config.EPS_TEST,
-                reward_scale=self.config.REW_SCALE,
+                epsilon=config.eps_test,
+                reward_scale=self.config.rew_scale,
             ),
             init=(expl_state, rng),
-            xs=jnp.arange(config.TEST_NUM_STEPS),
-            length=config.TEST_NUM_STEPS,
+            xs=jnp.arange(config.test_num_steps),
+            length=config.test_num_steps,
         )
         # return mean of done infos
         # todo: this `returned_episode` will always have a mean of 1 where it is non-zero
@@ -730,7 +730,7 @@ class Baseline:
             epsilon=1.0,  # random actions
             env=self.train_env,
             env_params=self.train_env_params,
-            reward_scale=self.config.REW_SCALE,
+            reward_scale=self.config.rew_scale,
         )
 
     # @jit
@@ -773,32 +773,32 @@ class Baseline:
                 epsilon=epsilon,
                 env=self.train_env,
                 env_params=self.train_env_params,
-                reward_scale=self.config.REW_SCALE,
+                reward_scale=self.config.rew_scale,
             ),
             init=(expl_state, rng),
-            xs=jnp.arange(config.NUM_STEPS),
-            length=config.NUM_STEPS,
+            xs=jnp.arange(config.num_steps),
+            length=config.num_steps,
         )
         # NOTE: Also needs to take into account data parallelism.
-        env_steps_taken = config.NUM_STEPS * config.NUM_ENVS
+        env_steps_taken = config.num_steps * config.num_envs
         if num_dp_devices := get_mesh_axis_size("batch"):
             env_steps_taken *= num_dp_devices
 
         # update timesteps count
         train_state = train_state.replace(timesteps=train_state.timesteps + env_steps_taken)
-        # There are `config.MEMORY_WINDOW` transitions in the memory buffer.
+        # There are `config.memory_window` transitions in the memory buffer.
 
-        if config.MEMORY_WINDOW > 0:
+        if config.memory_window > 0:
             # Create the train data by concatenating the memory + current transitions.
             train_transitions = jax.tree.map(
                 lambda memory, current: jnp.concatenate([memory, current]),
                 memory_transitions,
                 transitions,
             )
-            assert config.MEMORY_WINDOW > 0
-            # Take the last `MEMORY_WINDOW` transitions as the new memory buffer.
+            assert config.memory_window > 0
+            # Take the last `memory_window` transitions as the new memory buffer.
             memory_transitions = jax.tree.map(
-                lambda buffer: buffer[-config.MEMORY_WINDOW :],
+                lambda buffer: buffer[-config.memory_window :],
                 train_transitions,
             )
         else:
@@ -813,8 +813,8 @@ class Baseline:
                 transitions=train_transitions,
             ),
             init=(train_state, rng),
-            xs=jnp.arange(config.NUM_EPOCHS),
-            length=config.NUM_EPOCHS,
+            xs=jnp.arange(config.num_epochs),
+            length=config.num_epochs,
         )
         assert isinstance(loss, jax.Array)
         assert isinstance(qvals, jax.Array)
@@ -839,10 +839,10 @@ class Baseline:
         # if get_mesh_axis_size("batch"):
         train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
         # TODO: Re-add this outside `update_step` (in a sharded, smart way).
-        # if config.TEST_DURING_TRAINING:
+        # if config.test_during_training:
         #     rng, _rng = jax.random.split(rng)
         #     test_metrics = jax.lax.cond(
-        #         train_state.n_updates % int(config.NUM_UPDATES * config.TEST_INTERVAL) == 0,
+        #         train_state.n_updates % int(config.NUM_UPDATES * config.test_interval) == 0,
         #         lambda _: self.get_test_metrics(train_state, _rng),
         #         lambda _: test_metrics,
         #         operand=None,
@@ -875,7 +875,7 @@ class Baseline:
             # todo: use einops to simplify this.
             x = jax.random.permutation(rng, x, axis=1)  # shuffle the transitions
             x = x.reshape(
-                x.shape[0], config.NUM_MINIBATCHES, -1, *x.shape[2:]
+                x.shape[0], config.num_minibatches, -1, *x.shape[2:]
             )  # num_steps, minibatches, batch_size/num_minbatches,
             x = jnp.swapaxes(x, 0, 1)  # (minibatches, num_steps, batch_size/num_minbatches, ...)
             return x
@@ -966,11 +966,11 @@ class Baseline:
             mutable=["batch_stats"],
         )  # (num_steps, batch_size, num_actions)
         assert isinstance(q_vals, jax.Array)
-        # lambda returns are computed using NUM_STEPS as the horizon, and optimizing from t=0 to NUM_STEPS-1
+        # lambda returns are computed using num_steps as the horizon, and optimizing from t=0 to num_steps-1
         target_q_vals = jax.lax.stop_gradient(q_vals)
         last_q = target_q_vals[-1].max(axis=-1)
         target = self._compute_targets(
-            last_q,  # q_vals at t=NUM_STEPS-1
+            last_q,  # q_vals at t=num_steps-1
             target_q_vals[:-1],
             minibatch.reward[:-1],
             minibatch.done[:-1],
@@ -1004,14 +1004,14 @@ class Baseline:
         def _get_target(lambda_returns_and_next_q, rew_q_done):
             reward, q, done = rew_q_done
             lambda_returns, next_q = lambda_returns_and_next_q
-            target_bootstrap = reward + config.GAMMA * (1 - done) * next_q
+            target_bootstrap = reward + config.gamma * (1 - done) * next_q
             delta = lambda_returns - next_q
-            lambda_returns = target_bootstrap + config.GAMMA * config.LAMBDA * delta
+            lambda_returns = target_bootstrap + config.gamma * config.lambda * delta
             lambda_returns = (1 - done) * lambda_returns + done * reward
             next_q = jnp.max(q, axis=-1)
             return (lambda_returns, next_q), lambda_returns
 
-        lambda_returns = reward[-1] + config.GAMMA * (1 - done[-1]) * last_q
+        lambda_returns = reward[-1] + config.gamma * (1 - done[-1]) * last_q
         last_q = jnp.max(q_vals[-1], axis=-1)
         _, targets = jax.lax.scan(
             _get_target,
@@ -1039,7 +1039,7 @@ class Baseline:
         if env_params is None:
             env_params = self.train_env_params
         if reward_scale is None:
-            reward_scale = self.config.REW_SCALE
+            reward_scale = self.config.rew_scale
         # env = env or self.train_env
         # env_params = env_params or self.train_env_params
 
@@ -1146,7 +1146,7 @@ class Baseline:
         env_params = self.env_params
         network = self.network
         lr = self.lr
-        max_grad_norm = self.config.MAX_GRAD_NORM
+        max_grad_norm = self.config.max_grad_norm
         observation_space = env.observation_space(env_params)
         obs = observation_space.sample(rng)
         done = jnp.zeros_like(obs, shape=(), dtype=bool)
@@ -1200,8 +1200,8 @@ class Baseline:
         """Collect transitions, including the full env state at each step, for rendering."""
         # TODO: Use fewer environments for just creating the gif, assuming the network can still be used
         # and if we use just one env, make sure that batch_norm layers in the network are okay with that.
-        # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of NUM_STEPS?
-        # num_steps = self.config.TEST_NUM_STEPS
+        # todo: something lower than the 10_000 of test_num_steps but higher than the 128 of num_steps?
+        # num_steps = self.config.test_num_steps
         # env = self.base_test_env
 
         # env = self.env
@@ -1225,10 +1225,10 @@ class Baseline:
 
         fewer_envs_config = dataclasses.replace(
             self.config,
-            NUM_ENVS=num_envs,
-            NUM_STEPS=num_steps,
-            TEST_NUM_ENVS=num_envs,
-            TEST_NUM_STEPS=num_steps,
+            num_envs=num_envs,
+            num_steps=num_steps,
+            test_num_envs=num_envs,
+            test_num_steps=num_steps,
         )
         vec_env, vec_env_params = self.wrap_env(
             env=env, env_params=env_params, train=use_train_wrappers, config=fewer_envs_config
@@ -1256,7 +1256,7 @@ class Baseline:
                 epsilon=epsilon,
                 env=vec_env,
                 env_params=vec_env_params,
-                reward_scale=self.config.REW_SCALE,
+                reward_scale=self.config.rew_scale,
             )
             # Add the environment state as an output.
             return (expl_state, rng), (transition, info, expl_state.env_state)

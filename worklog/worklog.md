@@ -2,7 +2,7 @@
 
 Current state: Baseline works, and is easy to tweak and extend.
 
-- By default, uses all four GPUs for data parallelism is NUM_SEEDS=1.
+- By default, uses all four GPUs for data parallelism is num_seeds=1.
 - Support for running multiple seeds at once isn't there yet. There are issues around checkpointing and wandb logging.
 
 TODOs:

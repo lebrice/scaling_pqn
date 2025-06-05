@@ -2,11 +2,11 @@
 env:
   _target_: craftax.craftax_env.make_craftax_env_from_name
   name: Craftax-Symbolic-v1
-  auto_reset: ${not:${algo.USE_OPTIMISTIC_RESETS}}
+  auto_reset: ${not:${algo.use_optimistic_resets}}
 env_params:
   _target_: craftax.craftax.craftax_state.EnvParams
 test_env:
   _target_: craftax.craftax_env.make_craftax_env_from_name
   name: ${env.name}
-  auto_reset: ${not:${algo.USE_OPTIMISTIC_RESETS}}  # TODO: Don't use optimistic resets for test!
+  auto_reset: ${not:${algo.use_optimistic_resets}}  # TODO: Don't use optimistic resets for test!
 test_env_params: ${env_params}

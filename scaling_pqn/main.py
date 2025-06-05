@@ -90,7 +90,7 @@ auto_schema_plugin.config = auto_schema_plugin.AutoSchemaPluginConfig(
 
 @hydra.main(version_base=None, config_path="./configs", config_name="config")
 def main(dict_config: omegaconf.DictConfig):
-    # save_path = Path(config["SAVE_PATH"])
+    # save_path = Path(config["save_path"])
     log_level = int(dict_config["log_level"])
     if SLURM_ENV and SLURM_ENV.num_tasks > 1:
         setup_logging(SLURM_ENV.global_rank, SLURM_ENV.num_tasks, log_level)
@@ -145,22 +145,22 @@ def run(config_dict: dict) -> list[Results]:
 
     if (
         (_n_devices := jax.device_count()) > 1
-        and config.NUM_SEEDS == 1
+        and config.num_seeds == 1
         and data_parallel_devices <= 1
     ):
         raise ValueError(
-            f"NUM_SEEDS is set to 1, and there are {_n_devices} devices available. "
+            f"num_seeds is set to 1, and there are {_n_devices} devices available. "
             f"Turning on data parallelism with {_n_devices} devices.\n"
             f"Please consider either:\n"
-            f"  1) setting NUM_SEEDS to a multiple of {_n_devices} so that each device\n"
+            f"  1) setting num_seeds to a multiple of {_n_devices} so that each device\n"
             f"     is used for at least one run, OR:\n"
             f"  2) setting `data_parallel_devices` to {_n_devices} to use all devices\n"
             f"     for a single data-parallel training run."
         )
         # Alternatively, we could also automatically split up the envs on each GPU for data parallelism:
         algo_config = config_dict["algo"]
-        num_envs: int = algo_config["NUM_ENVS"]
-        test_num_envs: int = algo_config["TEST_NUM_ENVS"]
+        num_envs: int = algo_config["num_envs"]
+        test_num_envs: int = algo_config["test_num_envs"]
         assert num_envs % _n_devices == 0
         assert test_num_envs % _n_devices == 0
         config = dataclasses.replace(
@@ -169,27 +169,27 @@ def run(config_dict: dict) -> list[Results]:
             algo=hydra_zen.instantiate(
                 algo_config
                 | dict(
-                    NUM_ENVS=num_envs // _n_devices,
-                    TEST_NUM_ENVS=test_num_envs // _n_devices,
+                    num_envs=num_envs // _n_devices,
+                    test_num_envs=test_num_envs // _n_devices,
                 ),
             ),
         )
 
-    assert config.NUM_SEEDS >= 1
+    assert config.num_seeds >= 1
     assert 1 <= config.data_parallel_devices <= jax.device_count(), config.data_parallel_devices
     assert jax.device_count() % config.data_parallel_devices == 0
 
     n_groups = jax.device_count() // config.data_parallel_devices
-    if config.NUM_SEEDS % n_groups != 0:
+    if config.num_seeds % n_groups != 0:
         raise RuntimeError(
-            f"Unable to spread {config.NUM_SEEDS} seeds across {n_groups} data-parallel run groups!\n"
+            f"Unable to spread {config.num_seeds} seeds across {n_groups} data-parallel run groups!\n"
             f"There are {_n_devices} devices available, and each run uses {config.data_parallel_devices} devices.\n"
-            f"NUM_SEEDS={config.NUM_SEEDS} needs to be divisible by {n_groups}."
+            f"num_seeds={config.num_seeds} needs to be divisible by {n_groups}."
         )
 
     algo = config.instantiate_algo()
 
-    # if config.NUM_SEEDS == 1:
+    # if config.num_seeds == 1:
     #     if config.data_parallel_devices == 1:
     #         return [single_run(algo, config, config_dict)]
     #     return [single_data_parallel_run_shard_map(algo, config, config_dict)]
@@ -223,7 +223,7 @@ def run_multiple_seeds_in_grid_shard_map(
     For example, instead of (1/4, 1/4, 1/4, 1/4) x 4 seeds, it's better to use (1, 1, 1, 1) x 1
     """
     assert jax.device_count() % config.data_parallel_devices == 0, (
-        f"Can't distribute {config.NUM_SEEDS=} runs with {config.data_parallel_devices=} devices each: "
+        f"Can't distribute {config.num_seeds=} runs with {config.data_parallel_devices=} devices each: "
         f"{jax.device_count()=} is not divisible by {config.data_parallel_devices}!"
     )
     # Need to run some kind of N x M grid of runs. Probably doable with shard_map.
@@ -238,9 +238,9 @@ def run_multiple_seeds_in_grid_shard_map(
     # jax.sharding.set_mesh(mesh)
     # jax.sharding.use_mesh(mesh).__enter__()
 
-    logger.info(f"Running {config.NUM_SEEDS} seeds across a device mesh of size {mesh.shape}.")
+    logger.info(f"Running {config.num_seeds} seeds across a device mesh of size {mesh.shape}.")
     # divide the number of environments per device and re-wrap the environments? OR,
-    # assume that the algo.config.NUM_ENVS is intended to be the number of environment
+    # assume that the algo.config.num_envs is intended to be the number of environment
     # on each device, and then we would need to multiply stuff when logging things to wandb.
     # algo = algo.adapt_for_data_parallelism(data_parallel_devices=mesh.size)
     runner_state_partitionspec = RunnerState(
@@ -268,8 +268,8 @@ def run_multiple_seeds_in_grid_shard_map(
     runner_state_shardings = jax.tree.map(
         lambda v: jax.NamedSharding(mesh, v), runner_state_partitionspec
     )
-    # TODO: If `config.SEED` is already a list, use it directly instead?
-    seeds = config.SEED + jnp.arange(config.NUM_SEEDS)
+    # TODO: If `config.seed` is already a list, use it directly instead?
+    seeds = config.seed + jnp.arange(config.num_seeds)
     # TODO: Vary the test rng as well?
     test_seeds = seeds + 123
     rngs = jax.vmap(jax.random.key)(seeds)
@@ -289,12 +289,12 @@ def run_multiple_seeds_in_grid_shard_map(
                 "algo": (
                     config_dict["algo"]
                     | {  # Log the effective number of environments with data-parallelism turned on.
-                        "NUM_ENVS": algo.config.NUM_ENVS * config.data_parallel_devices,
-                        "TEST_NUM_ENVS": algo.config.TEST_NUM_ENVS * config.data_parallel_devices,
+                        "num_envs": algo.config.num_envs * config.data_parallel_devices,
+                        "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
                     }
                 ),
             },
-            mode=config.WANDB_MODE,
+            mode=config.wandb_mode,
         )
         for i, (seed, test_seed) in enumerate(zip(seeds, test_seeds))
     ]
@@ -334,7 +334,7 @@ def run_multiple_seeds_in_grid_shard_map(
         run_fn,
         in_shardings=(_sharding("seed"), _sharding("seed"), _sharding("batch"), _sharding()),
         out_shardings=_sharding(),
-    )(rngs, test_rngs, env_rngs, jnp.arange(config.NUM_SEEDS))
+    )(rngs, test_rngs, env_rngs, jnp.arange(config.num_seeds))
     return results
 
 
@@ -359,7 +359,7 @@ def _unused():
     # initial_state_fn = lambda rngs: initial_state_s(rngs, _env_rngs)
 
     # test_rngs = jax.vmap(jax.vmap(jax.random.key))(
-    #     jnp.arange(config.NUM_SEEDS * config.data_parallel_devices).reshape(config.NUM_SEEDS, -1)
+    #     jnp.arange(config.num_seeds * config.data_parallel_devices).reshape(config.num_seeds, -1)
     # )
     # TODO: getting this:  in get_test_metrics.
     # ValueError: Mesh of both lhs and rhs should match. Got lhs: AbstractMesh((), axis_types=()) and rhs: AbstractMesh('seed': 2, 'batch': 1, axis_types=(Explicit, Explicit))
@@ -443,7 +443,7 @@ def _unused():
             (transitions, env_states, infos),
             "seed batch num_envs ... -> seed (batch num_envs) ...",
             # batch=config.data_parallel_devices, # seems wrong for some reason, things a replicated?
-            seed=config.NUM_SEEDS,
+            seed=config.num_seeds,
         )
 
     update_step = jax.vmap(
@@ -517,7 +517,7 @@ def _unused():
     #     jax.tree.map(
     #         lambda v: jax.experimental.multihost_utils.process_allgather(v)[i], results
     #     )
-    #     for i in range(config.NUM_SEEDS)
+    #     for i in range(config.num_seeds)
     # ]
     return results  # todo: Wrong, but unused atm so it's not a big deal. Avoids gather/etc issues.
 
@@ -558,10 +558,10 @@ def main_loop(
 
     # Log at least every after each 5 % of the total number of updates
     # note, here `data_parallel_devices` is actually assumed to be 1.
-    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+    steps_per_iter = algo.config.num_envs * algo.config.num_steps * config.data_parallel_devices
     current_iteration = current_timestep // steps_per_iter  # todo: +1 when resuming?
-    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // steps_per_iter
-    remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
+    total_iterations = int(algo.config.total_timesteps) // steps_per_iter
+    remaining_iterations = (int(algo.config.total_timesteps) - current_timestep) // steps_per_iter
     logger.info(f"Total number of iterations left to do: {remaining_iterations}")
 
     # TODO: Use CLU perhaps in this (normal, non-jitted) loop?
@@ -607,8 +607,8 @@ def main_loop(
             algo.base_test_env,
             # env_params=algo.base_test_env_params,
             algo.base_test_env_params,
-            # num_steps=algo.config.NUM_STEPS,
-            algo.config.NUM_STEPS,
+            # num_steps=algo.config.num_steps,
+            algo.config.num_steps,
             # num_envs=max(1, 4 // config.data_parallel_devices),
             max(1, 4 // config.data_parallel_devices),
             # epsilon=0.0,
@@ -649,8 +649,8 @@ def main_loop(
         unit="Environment steps",
         desc=(
             "Training..."
-            if config.NUM_SEEDS == 1
-            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
+            if config.num_seeds == 1
+            else f"Training ({config.num_seeds} seeds in parallel)"
         ),
     ):
         start = time.time()
@@ -684,8 +684,8 @@ def main_loop(
             test_metrics = jax.block_until_ready(test_metrics)
             dt = time.time() - start
             test_steps = (
-                algo.config.TEST_NUM_ENVS
-                * algo.config.TEST_NUM_STEPS
+                algo.config.test_num_envs
+                * algo.config.test_num_steps
                 * config.data_parallel_devices
             )
             wandb_log(
@@ -755,10 +755,10 @@ def main_loop_jittable(
 
     # Log at least every after each 5 % of the total number of updates
     # note, here `data_parallel_devices` is actually assumed to be 1.
-    steps_per_iter = algo.config.NUM_ENVS * algo.config.NUM_STEPS * config.data_parallel_devices
+    steps_per_iter = algo.config.num_envs * algo.config.num_steps * config.data_parallel_devices
     current_iteration = current_timestep // steps_per_iter  # todo: +1 when resuming?
-    total_iterations = int(algo.config.TOTAL_TIMESTEPS) // steps_per_iter
-    remaining_iterations = (int(algo.config.TOTAL_TIMESTEPS) - current_timestep) // steps_per_iter
+    total_iterations = int(algo.config.total_timesteps) // steps_per_iter
+    remaining_iterations = (int(algo.config.total_timesteps) - current_timestep) // steps_per_iter
     logger.info(f"Total number of iterations left to do: {remaining_iterations}")
 
     # TODO: Use CLU perhaps in this (normal, non-jitted) loop?
@@ -810,8 +810,8 @@ def main_loop_jittable(
         unit="Environment steps",
         desc=(
             "Training..."
-            if config.NUM_SEEDS == 1
-            else f"Training ({config.NUM_SEEDS} seeds in parallel)"
+            if config.num_seeds == 1
+            else f"Training ({config.num_seeds} seeds in parallel)"
         ),
     )
 

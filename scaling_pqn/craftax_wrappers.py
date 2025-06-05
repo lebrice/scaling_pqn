@@ -280,7 +280,7 @@ class OptimisticResetVecEnvWrapper(BatchEnvWrapper[TEnvState, TEnvParams]):
     ):
         super().__init__(env, num_envs=num_envs)
         # more explicit version of this:
-        # reset_ratio = min(config.OPTIMISTIC_RESET_RATIO, config.NUM_ENVS)
+        # reset_ratio = min(config.optimistic_reset_ratio, config.num_envs)
         if reset_ratio > num_envs:
             logger.warning(
                 f"Reset ratio {reset_ratio} is greater than num_envs {num_envs}. Setting it to {num_envs}."

@@ -34,14 +34,14 @@ class Config[Algo: Baseline]:
     Each device gets different env_seed in initial_state.
     """
 
-    SEED: Static[int]
-    NUM_SEEDS: Static[int]
+    seed: Static[int]
+    num_seeds: Static[int]
 
-    SAVE_PATH: Static[str]
+    save_path: Static[str]
 
-    WANDB_MODE: Static[Literal["disabled", "online", "offline"]]
-    PROJECT: Static[str]
-    ENTITY: Static[str]
+    wandb_mode: Static[Literal["disabled", "online", "offline"]]
+    project: Static[str]
+    entity: Static[str]
 
     log_level: Static[int] = 2
 

@@ -10,14 +10,14 @@ test_env: ${env}
 
 jit: true
 
-SEED: 0
-NUM_SEEDS: 1
+seed: 0
+num_seeds: 1
 data_parallel_devices: 1
 
-SAVE_PATH: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
-WANDB_MODE: "disabled" # set to online or offline to activate wandb
-ENTITY: ""
-PROJECT: ""
+save_path: ${oc.env:SCRATCH,.}/logs/${oc.env:SLURM_JOB_ID,${now:%Y-%m-%d_%H-%M-%S}}
+wandb_mode: "disabled" # set to online or offline to activate wandb
+entity: ""
+project: ""
 
 log_level: 1
 

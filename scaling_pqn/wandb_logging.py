@@ -53,8 +53,8 @@ def wandb_init[**P, OutT](
         kwargs["mode"] = "disabled"
     config.update(extra_config or {})
     kwargs["reinit"] = "create_new"
-    # entity=config.ENTITY if config.ENTITY else None,
-    # project=config.PROJECT if config.PROJECT else None,
+    # entity=config.entity if config.entity else None,
+    # project=config.project if config.project else None,
     return _fn(*args, **kwargs, config=config | (extra_config or {}))  # type: ignore
 
 

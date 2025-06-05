@@ -2,5 +2,5 @@
 optimistic_reset:
   _target_: scaling_pqn.craftax_wrappers.OptimisticResetVecEnvWrapper
   _partial_: true
-  num_envs: ${oc.select:algo.NUM_ENVS,1024}
+  num_envs: ${oc.select:algo.num_envs,1024}
   reset_ratio: 16
