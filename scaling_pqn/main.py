@@ -349,6 +349,7 @@ def run(config_dict: dict) -> list[Results]:
     def _sharding(*spec: str | None) -> jax.NamedSharding:
         return jax.NamedSharding(mesh, PartitionSpec(*spec))
 
+    # results = run_fn(rng, test_rng, env_rng, jnp.arange(config.num_seeds))
     # Jit only:
     results = jax.jit(
         run_fn,
@@ -617,11 +618,6 @@ def setup_logging(local_rank: int, num_processes: int, verbose: int):
     logging.getLogger("jax").setLevel(
         logging.DEBUG if verbose == 3 else logging.INFO if verbose == 2 else logging.WARNING
     )
-
-
-def rearrange(v: T, pattern: str, **kwargs) -> T:
-    """einops.rearrange applicable to pytrees (as well as tensors)."""
-    return jax.tree.map(functools.partial(einops.rearrange, pattern=pattern, **kwargs), v)
 
 
 def time_fn(fn: Callable[P, OutT], desc: str = ""):

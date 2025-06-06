@@ -8,8 +8,10 @@ import typing
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Generic, Self, TypedDict, TypeVar
+from jax._src.core import get_axis_env
 
 import chex
+import einops
 import flax
 import flax.jax_utils
 import flax.linen
@@ -39,6 +41,7 @@ from scaling_pqn.craftax_wrappers import (
     LogWrapper,
     OptimisticResetVecEnvWrapper,
 )
+from scaling_pqn.utils import rearrange
 from scaling_pqn.networks.cnn import CnnQNetwork
 from scaling_pqn.networks.network import QNetworkOutput
 from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
@@ -822,8 +825,8 @@ class Baseline:
                 train_transitions,
             )
         else:
-            # Otherwise the memory_transitions just stays as-is (a 0-length array).
             train_transitions = transitions
+            # The memory_transitions just stays as-is (a 0-length array).
 
         # NETWORKS UPDATE
         (train_state, rng), (loss, qvals) = jax.lax.scan(
@@ -856,8 +859,8 @@ class Baseline:
             infos,
         )
         train_metrics.update(done_infos)
-        # if get_mesh_axis_size("batch"):
-        train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
+        if get_axis_env().axis_exists("batch"):
+            train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
         # TODO: Re-add this outside `update_step` (in a sharded, smart way).
         # if config.test_during_training:
         #     rng, _rng = jax.random.split(rng)
@@ -893,19 +896,21 @@ class Baseline:
         def preprocess_transition(x, rng):
             # x: (num_steps, num_envs, ...)
             # todo: use einops to simplify this.
-            x = jax.random.permutation(rng, x, axis=1)  # shuffle the transitions
-            x = x.reshape(
-                x.shape[0], config.num_minibatches, -1, *x.shape[2:]
-            )  # num_steps, minibatches, batch_size/num_minbatches,
-            x = jnp.swapaxes(x, 0, 1)  # (minibatches, num_steps, batch_size/num_minbatches, ...)
+            x = jax.random.permutation(rng, x, axis=1)  # shuffle along the envs axis
+            x = einops.rearrange(
+                x,
+                "t (minibatches envs) ... -> minibatches t envs ...",
+                minibatches=config.num_minibatches,
+            )
+            # x = x.reshape(
+            #     x.shape[0], config.num_minibatches, -1, *x.shape[2:]
+            # )  # num_steps, minibatches, batch_size/num_minbatches,
+            # x = jnp.swapaxes(x, 0, 1)  # (minibatches, num_steps, batch_size/num_minbatches, ...)
             return x
 
         rng, _rng = jax.random.split(rng)
-        minibatches = jax.tree_util.tree_map(
-            lambda x: preprocess_transition(x, _rng),
-            transitions,
-        )  # num_minibatches, num_steps+memory_window, batch_size/num_minbatches, ...
-
+        # num_minibatches, num_steps+memory_window, batch_size/num_minbatches, ...
+        minibatches = jax.tree_util.tree_map(lambda x: preprocess_transition(x, _rng), transitions)
         rng, _rng = jax.random.split(rng)
         (train_state, rng), (loss, qvals) = jax.lax.scan(
             lambda train_state_and_rng, minibatch: self._learn_phase(
@@ -928,16 +933,12 @@ class Baseline:
         # with batch_size = num_envs/num_minibatches
 
         train_state, rng = carry
-        oldest_network_output = jax.tree.map(
-            lambda x: x[0], minibatch.network_output
-        )  # hs of oldest step (batch_size, hidden_size)
 
         (loss, (updates, qvals)), grads = jax.value_and_grad(
             lambda params: self._loss_fn(
                 params,
                 minibatch=minibatch,
                 train_state=train_state,
-                network_output=oldest_network_output,
                 # hs=hs,
                 # network=network,
                 # config=config,
@@ -967,34 +968,48 @@ class Baseline:
         *,
         minibatch: Transition,
         train_state: CustomTrainState,
-        network_output: QNetworkOutput,
     ):
         network = self.network
         if isinstance(network, RNNQNetwork):
-            agent_in = (
+            assert isinstance(minibatch.network_output, RnnNetworkOutput)
+            # hs of oldest step (batch_size, hidden_size)
+            hs = minibatch.network_output.hidden[0]
+
+            (_hs, q_vals), updates = network.apply(
+                {"params": params, "batch_stats": train_state.batch_stats},
+                hs,
                 minibatch.obs,
                 minibatch.last_done,
                 minibatch.last_action,
+                train=True,
+                mutable=["batch_stats"],
             )
-            assert isinstance(network_output, RnnNetworkOutput)
-            hs = network_output.hidden
-            (_, q_vals), updates = network.apply(
-                {"params": params, "batch_stats": train_state.batch_stats},
-                hs,
-                *agent_in,
-                train=True,
-                mutable=["batch_stats"],
-            )  # (num_steps, batch_size, num_actions)
-            assert isinstance(q_vals, jax.Array)
+            assert isinstance(q_vals, jax.Array)  # (num_steps, batch_size, num_actions)
         else:
-            q_vals, updates = network.apply(
-                {"params": params, "batch_stats": train_state.batch_stats},
-                minibatch.obs,
-                train=True,
-                mutable=["batch_stats"],
-            )  # (num_steps, batch_size, num_actions)
+            # CNN can't handle the timestamp + batch dimensions here. Collapse them.
+            # minibatch = rearrange(minibatch, "t b ... -> (t b) ...")
+
+            def _fn(obs):
+                q_vals, updates = network.apply(
+                    {"params": params, "batch_stats": train_state.batch_stats},
+                    obs,
+                    train=True,
+                    mutable=["batch_stats"],
+                )
+                assert isinstance(q_vals, jax.Array)
+                return q_vals, updates
+
+            q_vals, updates = jax.vmap(_fn)(minibatch.obs)
+            updates = jax.tree.map(lambda v: jnp.mean(v, axis=0), updates)
+            # q_vals, updates = network.apply(
+            #     {"params": params, "batch_stats": train_state.batch_stats},
+            #     minibatch.obs,
+            #     train=True,
+            #     mutable=["batch_stats"],
+            # )
             assert isinstance(q_vals, jax.Array)
-        # lambda returns are computed using num_steps as the horizon, and optimizing from t=0 to num_steps-1
+        # lambda returns are computed using num_steps as the horizon,
+        # and optimizing from t=0 to num_steps-1
         target_q_vals = jax.lax.stop_gradient(q_vals)
         last_q = target_q_vals[-1].max(axis=-1)
         target = self._compute_targets(
@@ -1013,7 +1028,10 @@ class Baseline:
 
         loss = 0.5 * jnp.square(chosen_action_qvals - target).mean()
         # if get_mesh_axis_size("batch"):
-        loss = jax.lax.pmean(loss, axis_name="batch")
+        from jax._src.core import get_axis_env
+
+        if get_axis_env().axis_exists("batch"):
+            loss = jax.lax.pmean(loss, axis_name="batch")
         # todo: probably not necessary (already passing the `axis_name="batch"` to the BatchNorm layers)
         # updates = jax.lax.pmean(updates, axis_name="batch")
 

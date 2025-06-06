@@ -138,16 +138,17 @@ class JaxLogEnvPoolWrapper(Wrapper):
     def default_params(self):
         return EnvParams(max_steps_in_episode=10000)  # FIXME: fix this.
 
-    @partial(jax.jit, static_argnums=(0, 2))
+    # @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, rng: jax.Array, params: EnvParams | None = None):
-        # observations, infos = self.env.reset()
-        new_handle, state = self.recv_f(self.init_handle)
-        observations, rewards, terminated, truncated, infos = state
+        observations, infos = self.env.reset()
+        # new_handle, state = self.recv_f(self.init_handle)
+        # observations, rewards, terminated, truncated, infos = state
         lives = infos["lives"]
-        print(jax.tree.map(jax.typeof, state))
+        # print(jax.tree.map(jax.typeof, state))
 
         env_state = EnvPoolState(
-            handle=jnp.array(new_handle),
+            handle=jnp.array(self.init_handle),
+            # handle=jnp.array(new_handle),
             lives=lives,
             time=infos["elapsed_step"],
         )
@@ -162,7 +163,7 @@ class JaxLogEnvPoolWrapper(Wrapper):
         )
         return observations, env_state
 
-    @partial(jax.jit, static_argnums=(0,))
+    # @partial(jax.jit, static_argnums=(0,))
     def step(
         self,
         rng: jax.Array,
@@ -175,7 +176,7 @@ class JaxLogEnvPoolWrapper(Wrapper):
         # for gym >= 0.26
         # handle1, (new_states, rew, term, trunc, info) = self.step_f(state.env_state.handle, action)
         new_handle, (observations, rewards, terminated, truncated, infos) = self.step_f(
-            state.env_state.handle, action
+            state.env_state.handle, action, jnp.arange(self.num_envs, dtype=jnp.int32)
         )
         done = terminated | truncated
         # TODO: What's the difference between `rewards` and `infos["reward"]`?

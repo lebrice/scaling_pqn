@@ -5,7 +5,7 @@ import typing
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar, overload
-
+import einops
 import chex
 import hydra
 import jax
@@ -342,3 +342,8 @@ def first_val(v: int | jax.Array):
 def add_prefix(prefix: str, d: Mapping[str, T]) -> dict[str, T]:
     """Add a prefix to all keys in a dictionary."""
     return {f"{prefix}{k}": v for k, v in d.items()}
+
+
+def rearrange(v: T, pattern: str, **kwargs) -> T:
+    """einops.rearrange applicable to pytrees (as well as tensors)."""
+    return jax.tree.map(functools.partial(einops.rearrange, pattern=pattern, **kwargs), v)
