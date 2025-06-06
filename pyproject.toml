@@ -25,7 +25,7 @@ dependencies = [
     "purejaxql",
     "parallel-wandb>=0.0.2",
     "gymnasium>=1.1.1",
-    "envpool>=0.8.4",
+    "envpool",
 ]
 
 [project.optional-dependencies]
@@ -37,7 +37,7 @@ xtils = [{ git = "https://github.com/jessefarebro/xtils" }]
 purejaxql = { git = "https://www.github.com/mttga/purejaxql" }
 tensor-regression = { git = "https://www.github.com/lebrice/tensor_regression" }
 gymnax = { git = "https://www.github.com/lebrice/gymnax", rev = "fix-classic-control-rendering" }
-envpool = { git = "https://github.com/pseudo-rnd-thoughts/envpool", rev = "jax-interpreter-mlir" }
+envpool = { path = "envpool" }
 
 
 [build-system]

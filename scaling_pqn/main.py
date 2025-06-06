@@ -204,12 +204,7 @@ def run(config_dict: dict) -> list[Results]:
     #     return run_multiple_seeds_in_grid(algo, config, config_dict=config_dict)
     # BUG: Weird, getting OOM errors (and 'donated buffers could not be reused') when
     # using this general function in the simple, 1-seed, 1-device case and 1024 envs!
-    return run_multiple_seeds_in_grid_shard_map(algo, config, config_dict=config_dict)
 
-
-def run_multiple_seeds_in_grid_shard_map(
-    algo: Baseline, config: Config, config_dict: dict
-) -> list[Results]:
     """Use jax.shard_map with a 2d grid to run multiple training runs in parallel where each run
     uses more potentially than one device.
 
@@ -270,29 +265,51 @@ def run_multiple_seeds_in_grid_shard_map(
         lambda v: jax.NamedSharding(mesh, v), runner_state_partitionspec
     )
     # TODO: If `config.seed` is already a list, use it directly instead?
-    seeds = config.seed + jnp.arange(config.num_seeds)
-    # TODO: Vary the test rng as well?
-    test_seeds = seeds + 123
-    rngs = jax.vmap(jax.random.key)(seeds)
-    test_rngs = jax.vmap(jax.random.key)(test_seeds)
+    if config.num_seeds > 1:
+        seeds = config.seed + jnp.arange(config.num_seeds)
+        # TODO: Vary the test rng as well?
+        test_seeds = seeds + 123
+        rng = jax.vmap(jax.random.key)(seeds)
+        test_rng = jax.vmap(jax.random.key)(test_seeds)
 
-    # note: could be done differently: here the env rng is independent of `rng`.
-    env_rngs = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
-
-    wandb_runs = parallel_wandb.wandb_init(
-        {"config": {"seed": seeds, "test_seeds": test_seeds}},
-        config=config_dict
-        | {
-            "algo": (
-                config_dict["algo"]
-                | {  # Log the effective number of environments with data-parallelism turned on.
-                    "num_envs": algo.config.num_envs * config.data_parallel_devices,
-                    "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
+        wandb_runs = parallel_wandb.wandb_init(
+            {"config": {"seed": seeds, "test_seeds": test_seeds}},
+            config=config_dict
+            | {
+                "algo": (
+                    config_dict["algo"]
+                    | {  # Log the effective number of environments with data-parallelism turned on.
+                        "num_envs": algo.config.num_envs * config.data_parallel_devices,
+                        "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
+                    }
+                ),
+            },
+            mode=config.wandb_mode,
+        )
+    else:
+        seed = config.seed
+        test_seed = seed + 123
+        rng = jax.random.key(seed)
+        test_rng = jax.random.key(test_seed)
+        wandb_runs = parallel_wandb.wandb_init(
+            {
+                "config": {
+                    "seed": jnp.asarray(seed).reshape((1,)),
+                    "test_seeds": jnp.asarray(test_seed).reshape((1,)),
                 }
-            ),
-        },
-        mode=config.wandb_mode,
-    )
+            },
+            config=config_dict
+            | {
+                "algo": (
+                    config_dict["algo"]
+                    | {  # Log the effective number of environments with data-parallelism turned on.
+                        "num_envs": algo.config.num_envs * config.data_parallel_devices,
+                        "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
+                    }
+                ),
+            },
+            mode=config.wandb_mode,
+        )
 
     run_fn = functools.partial(
         main_loop_jittable,
@@ -304,8 +321,16 @@ def run_multiple_seeds_in_grid_shard_map(
         config=config,
         mesh=mesh,
     )
-    run_fn = jax.vmap(run_fn, in_axes=(None, None, 0, None), axis_name="batch")
-    run_fn = jax.vmap(run_fn, in_axes=(0, 0, None, 0), axis_name="seed")
+
+    if config.data_parallel_devices > 1:
+        # note: could be done differently: here the env rng is independent of `rng`.
+        env_rng = jax.vmap(jax.random.key)(jnp.arange(config.data_parallel_devices))
+        run_fn = jax.vmap(run_fn, in_axes=(None, None, 0, None), axis_name="batch")
+    else:
+        env_rng = jax.random.key(0)
+
+    if config.num_seeds > 1:
+        run_fn = jax.vmap(run_fn, in_axes=(0, 0, None, 0), axis_name="seed")
 
     # Shard-map:
     # results = jax.jit(
@@ -327,9 +352,14 @@ def run_multiple_seeds_in_grid_shard_map(
     # Jit only:
     results = jax.jit(
         run_fn,
-        in_shardings=(_sharding("seed"), _sharding("seed"), _sharding("batch"), _sharding()),
+        in_shardings=(
+            _sharding("seed") if config.num_seeds > 1 else _sharding(),
+            _sharding("seed") if config.num_seeds > 1 else _sharding(),
+            _sharding("batch") if config.data_parallel_devices > 1 else _sharding(),
+            _sharding(),
+        ),
         out_shardings=_sharding(),
-    )(rngs, test_rngs, env_rngs, jnp.arange(config.num_seeds))
+    )(rng, test_rng, env_rng, jnp.arange(config.num_seeds))
     return results
 
 
@@ -351,7 +381,7 @@ def main_loop_jittable(
     #     suffix = "_".join(map(str, grid_pos))
     #     return base_log_dir / suffix
 
-    runner_state = time_fn(algo.initial_state)(rng, env_rngs)
+    runner_state = algo.initial_state(rng, env_rngs)
     assert isinstance(runner_state, RunnerState)
     logger.info(
         "Initial runner state: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, runner_state))

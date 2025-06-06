@@ -1,0 +1,3 @@
+[submodule "envpool"]
+	path = envpool
+	url = ./envpool
