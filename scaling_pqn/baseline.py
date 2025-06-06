@@ -32,12 +32,15 @@ from matplotlib import pyplot as plt
 from pydantic import PositiveFloat, PositiveInt
 from xtils.jitpp import Static
 
+from scaling_pqn.atari_wrappers import JaxLogEnvPoolWrapper
 from scaling_pqn.craftax_wrappers import (
     BatchEnvWrapper,
     LogEnvState,
     LogWrapper,
     OptimisticResetVecEnvWrapper,
 )
+from scaling_pqn.networks.cnn import CnnQNetwork
+from scaling_pqn.networks.network import QNetworkOutput
 from scaling_pqn.networks.rnn import RnnNetworkOutput, RNNQNetwork, TrainStateWithBatchStats
 from scaling_pqn.utils import get_mesh_axis_size, register_dataclass, scan_with_progress
 
@@ -56,15 +59,16 @@ logger = logging.getLogger(__name__)
 @register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Transition:
-    # todo: could be put into a sub-dataclass for the network outputs or similar.
-    last_hs: list[tuple[jax.Array, jax.Array]]
     obs: jax.Array
     action: jax.Array
     reward: jax.Array
     done: jax.Array
     last_done: jax.Array
     last_action: jax.Array
+    # todo: could be put into a sub-dataclass for the network outputs or similar.
+    # last_hs: list[tuple[jax.Array, jax.Array]]
     q_vals: jax.Array
+    network_output: QNetworkOutput
 
 
 NetworkOutputT = TypeVar("NetworkOutputT")
@@ -259,7 +263,7 @@ class Baseline:
 
     config: AlgoConfig
 
-    network: Static[RNNQNetwork]
+    network: Static[RNNQNetwork | CnnQNetwork]
     eps_scheduler: Static[optax.Schedule]
     lr: Static[optax.ScalarOrSchedule]
 
@@ -373,7 +377,13 @@ class Baseline:
         if base_test_env_params is None:
             base_test_env_params = env_params
 
-        # TODO: for now we assume that the env is a craftax env.
+        if isinstance(env, JaxLogEnvPoolWrapper):
+            train_env = env
+            train_env_params = env_params
+            test_env = LogWrapper(base_test_env)
+            test_env_params = base_test_env_params
+            return train_env, train_env_params, test_env, test_env_params
+
         train_env = LogWrapper(env)
         train_env_params = env_params
         test_env = LogWrapper(base_test_env)
@@ -526,10 +536,6 @@ class Baseline:
             network=network,
         )
 
-        assert expl_state.network_output.action.shape == (train_env.num_envs,), (
-            train_env,
-            expl_state.network_output.action.shape,
-        )
         # step randomly to have the initial memory window
 
         # Attempt to get the carry input and output to be replicated the same way, doesn't work!
@@ -701,7 +707,6 @@ class Baseline:
         self,
         obs: jax.Array,
         done: jax.Array,
-        last_action: jax.Array,
         last_network_output: RnnNetworkOutput,
         train_state: CustomTrainState,
         train: bool = False,
@@ -709,7 +714,6 @@ class Baseline:
         action, network_output = self.network.get_action(
             obs,
             done,
-            last_action,
             last_network_output=last_network_output,
             train_state=train_state,
             train=train,
@@ -909,22 +913,17 @@ class Baseline:
         # with batch_size = num_envs/num_minibatches
 
         train_state, rng = carry
-        hs = jax.tree.map(
-            lambda x: x[0], minibatch.last_hs
+        oldest_network_output = jax.tree.map(
+            lambda x: x[0], minibatch.network_output
         )  # hs of oldest step (batch_size, hidden_size)
-        agent_in = (
-            minibatch.obs,
-            minibatch.last_done,
-            minibatch.last_action,
-        )
 
         (loss, (updates, qvals)), grads = jax.value_and_grad(
             lambda params: self._loss_fn(
                 params,
                 minibatch=minibatch,
                 train_state=train_state,
-                agent_in=agent_in,
-                hs=hs,
+                network_output=oldest_network_output,
+                # hs=hs,
                 # network=network,
                 # config=config,
             ),
@@ -953,20 +952,33 @@ class Baseline:
         *,
         minibatch: Transition,
         train_state: CustomTrainState,
-        agent_in: tuple[jax.Array, jax.Array, jax.Array],
-        hs: Any,
+        network_output: QNetworkOutput,
     ):
-        # todo: why is there a distinction between agent_in and `minibatch`?
-        # What's in each again?
         network = self.network
-        (_, q_vals), updates = network.apply(
-            {"params": params, "batch_stats": train_state.batch_stats},
-            hs,
-            *agent_in,
-            train=True,
-            mutable=["batch_stats"],
-        )  # (num_steps, batch_size, num_actions)
-        assert isinstance(q_vals, jax.Array)
+        if isinstance(network, RNNQNetwork):
+            agent_in = (
+                minibatch.obs,
+                minibatch.last_done,
+                minibatch.last_action,
+            )
+            assert isinstance(network_output, RnnNetworkOutput)
+            hs = network_output.hidden
+            (_, q_vals), updates = network.apply(
+                {"params": params, "batch_stats": train_state.batch_stats},
+                hs,
+                *agent_in,
+                train=True,
+                mutable=["batch_stats"],
+            )  # (num_steps, batch_size, num_actions)
+            assert isinstance(q_vals, jax.Array)
+        else:
+            q_vals, updates = network.apply(
+                {"params": params, "batch_stats": train_state.batch_stats},
+                minibatch.obs,
+                train=True,
+                mutable=["batch_stats"],
+            )  # (num_steps, batch_size, num_actions)
+            assert isinstance(q_vals, jax.Array)
         # lambda returns are computed using num_steps as the horizon, and optimizing from t=0 to num_steps-1
         target_q_vals = jax.lax.stop_gradient(q_vals)
         last_q = target_q_vals[-1].max(axis=-1)
@@ -1077,7 +1089,6 @@ class Baseline:
         network_actions, network_outputs = self.get_action(
             obs=expl_state.obs,
             done=expl_state.done,
-            last_action=expl_state.action,
             last_network_output=expl_state.network_output,
             train_state=train_state,
             # (TODO: check if/when `train=True` would make sense to use with batch_norm in flax)
@@ -1107,9 +1118,11 @@ class Baseline:
             reward=reward_scale * reward,
             done=new_done,
             last_done=last_done,
-            last_action=last_action,
-            last_hs=expl_state.network_output.hidden,  # OLD hidden states
+            # TODO: Very strange: combination of old and new stuff:
+            last_action=last_action,  # OLD last action
             q_vals=network_outputs.q_values,  # NEW q-values
+            network_output=network_outputs,
+            # last_hs=expl_state.network_output.hidden,  # OLD hidden states
         )
         expl_state = ExplorationState(
             # hs=new_hs,
@@ -1168,10 +1181,16 @@ class Baseline:
         #     jnp.zeros((1, 1)),  # (time_step, batch size)
         #     jnp.zeros((1, 1)),  # (time_step, batch size)
         # )  # (obs, dones, last_actions)
-        init_hs = network.initialize_carry(1)  # (batch_size, hidden_dim)
-        # todo: shard_map errors in there:
-        # Exception: Scan carry input and output got mismatched replication types [None, None] and [{'batch'}, {'batch'}].
-        network_variables = network.init(rng, init_hs, obs, done, last_action, train=False)
+        # FIXME:
+        if isinstance(network, RNNQNetwork):
+            init_hs = network.initialize_carry(1)  # (batch_size, hidden_dim)
+            # todo: shard_map errors in there:
+            # Exception: Scan carry input and output got mismatched replication types [None, None] and [{'batch'}, {'batch'}].
+            network_variables = network.init(rng, init_hs, obs, done, last_action, train=False)
+        else:
+            # todo: fix this, sort-of assumes that it's a CNN.
+            network_variables = network.init(rng, obs, train=False)
+
         tx = optax.chain(
             optax.clip_by_global_norm(max_grad_norm),
             optax.radam(learning_rate=lr),

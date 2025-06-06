@@ -107,7 +107,7 @@ class Wrapper(Environment[TEnvState, TEnvParams], Generic[TEnvState, TEnvParams,
         state: EnvState,
         action: jax.Array,
         params: EnvParams | None = None,
-    ):
+    ) -> tuple[jax.Array, TEnvState, jax.Array, jax.Array, dict]:
         return self.env.step(rng, state, action, params)
 
     def step_env(
@@ -116,7 +116,7 @@ class Wrapper(Environment[TEnvState, TEnvParams], Generic[TEnvState, TEnvParams,
         state: TEnvState,
         action: int | float | chex.Array,
         params: TEnvParams,
-    ) -> tuple[chex.Array, TEnvState, jnp.ndarray, jnp.ndarray, dict[Any, Any]]:
+    ) -> tuple[jax.Array, TEnvState, jax.Array, jax.Array, dict]:
         """Environment-specific step transition."""
         return self.env.step_env(key, state, action, params)
 

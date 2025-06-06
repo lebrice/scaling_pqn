@@ -1,5 +1,6 @@
 defaults:
   - baseline
+  - override network: cnn
 
 total_timesteps: 5e7 # with 4 frame skip correpsnds to 200m frames
 total_timesteps_decay: 5e7 # will be used for decay functions (epsilon and lr)

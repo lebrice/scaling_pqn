@@ -37,6 +37,7 @@ xtils = [{ git = "https://github.com/jessefarebro/xtils" }]
 purejaxql = { git = "https://www.github.com/mttga/purejaxql" }
 tensor-regression = { git = "https://www.github.com/lebrice/tensor_regression" }
 gymnax = { git = "https://www.github.com/lebrice/gymnax", rev = "fix-classic-control-rendering" }
+envpool = { git = "https://github.com/pseudo-rnd-thoughts/envpool", rev = "jax-interpreter-mlir" }
 
 
 [build-system]

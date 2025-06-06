@@ -1,5 +1,21 @@
+import einops
+from gymnax import EnvParams
+import gymnax
+import gymnax.environments.spaces
+import jax
 import flax.linen as nn
 import jax.numpy as jnp
+
+from scaling_pqn.atari_wrappers import JaxLogEnvPoolWrapper
+from scaling_pqn.networks.network import NetworkOutput, QNetworkOutput
+from flax.training.train_state import TrainState
+
+from scaling_pqn.networks.rnn import TrainStateWithBatchStats
+
+
+class CnnNetworkOutput(QNetworkOutput):
+    q_values: jax.Array
+    action: jax.Array
 
 
 class CNN(nn.Module):
@@ -53,8 +69,10 @@ class CnnQNetwork(nn.Module):
     norm_input: bool = False
 
     @nn.compact
-    def __call__(self, x: jnp.ndarray, train: bool):
-        x = jnp.transpose(x, (0, 2, 3, 1))
+    def __call__(self, x: jax.Array, train: bool):
+        # x = jnp.transpose(x, (0, 2, 3, 1))
+        assert isinstance(x, jax.Array), x
+        x = einops.rearrange(x, "... c h w -> ... h w c")
         if self.norm_input:
             x = nn.BatchNorm(use_running_average=not train)(x)
         else:
@@ -69,9 +87,34 @@ class CnnQNetwork(nn.Module):
         self,
         obs: jax.Array,
         done: jax.Array,
-        last_action: jax.Array,
-        last_network_output: RnnNetworkOutput,
+        last_network_output: NetworkOutput,
         train_state: TrainStateWithBatchStats,
         train: bool = False,
     ):
-        raise NotImplementedError()
+        q_vals = self.apply(
+            {
+                "params": train_state.params,
+                "batch_stats": train_state.batch_stats,
+            },
+            obs,
+            train=train,
+        )
+        assert isinstance(q_vals, jax.Array)
+        action = jnp.argmax(q_vals, axis=-1)
+        return action, CnnNetworkOutput(q_values=q_vals, action=action)
+
+    def initialize_carry_2(
+        self,
+        rng: jax.Array,
+        env: JaxLogEnvPoolWrapper,
+        env_params: EnvParams,
+    ):
+        """Initialize the "carry" (dataclass) used when stepping through the env with scan."""
+        # could eventually need a network seed for this init (in addition to the env seed?)
+        num_envs = env.num_envs
+        action_space = env.action_space(env_params)
+        assert isinstance(action_space, gymnax.environments.spaces.Discrete)
+        return CnnNetworkOutput(
+            q_values=jnp.zeros((num_envs, action_space.n), dtype=jnp.float32),
+            action=jnp.zeros((num_envs,), dtype=jnp.int32),
+        )

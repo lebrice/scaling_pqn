@@ -271,7 +271,7 @@ wheels = [
 [[package]]
 name = "envpool"
 version = "0.8.4"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/pseudo-rnd-thoughts/envpool?rev=jax-interpreter-mlir#bc5b0c4087137073599cc89d843845e5b46da832" }
 dependencies = [
     { name = "dm-env" },
     { name = "gym" },
@@ -281,9 +281,6 @@ dependencies = [
     { name = "packaging" },
     { name = "types-protobuf" },
     { name = "typing-extensions" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/6b/ad3b787d5e91ea06bc0374dbaad8682f67c5205d8c8b9ba46682f65ff4d7/envpool-0.8.4-cp311-cp311-manylinux_2_24_x86_64.whl", hash = "sha256:2407294307a3e20c18787bb836a94cc0649e708b04d8a8200be674f5fc46f3b4", size = 74886340 },
 ]
 
 [[package]]
@@ -1617,7 +1614,7 @@ requires-dist = [
     { name = "chex", specifier = ">=0.1.86" },
     { name = "craftax", specifier = ">=1.4.5" },
     { name = "einops", specifier = ">=0.8.1" },
-    { name = "envpool", specifier = ">=0.8.4" },
+    { name = "envpool", git = "https://github.com/pseudo-rnd-thoughts/envpool?rev=jax-interpreter-mlir" },
     { name = "flax", specifier = ">=0.10.4" },
     { name = "gym", extras = ["atari"], specifier = ">=0.23.1" },
     { name = "gymnasium", specifier = ">=1.1.1" },

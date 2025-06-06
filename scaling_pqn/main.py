@@ -344,12 +344,12 @@ def main_loop_jittable(
     mesh: jax.sharding.Mesh,
 ) -> Results:
     # todo: Add a log_dir argument, or use the wandb_run.dir ?
-    base_log_dir = Path(f"logs/{os.environ['SLURM_JOB_ID']}")
+    # base_log_dir = Path(f"logs/{os.environ['SLURM_JOB_ID']}")
 
-    def get_log_dir(grid_pos: tuple[int, ...]) -> Path:
-        # Also works fine with empty grid_pos: gives the base log dir.
-        suffix = "_".join(map(str, grid_pos))
-        return base_log_dir / suffix
+    # def get_log_dir(grid_pos: tuple[int, ...]) -> Path:
+    #     # Also works fine with empty grid_pos: gives the base log dir.
+    #     suffix = "_".join(map(str, grid_pos))
+    #     return base_log_dir / suffix
 
     runner_state = time_fn(algo.initial_state)(rng, env_rngs)
     assert isinstance(runner_state, RunnerState)

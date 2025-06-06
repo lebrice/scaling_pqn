@@ -18,6 +18,7 @@ from gymnax.environments.environment import Environment, TEnvParams
 
 from scaling_pqn.craftax_wrappers import BatchEnvWrapper
 from scaling_pqn.networks.layers import BatchRenorm
+from scaling_pqn.networks.network import QNetworkOutput
 from scaling_pqn.utils import register_dataclass
 
 
@@ -25,9 +26,7 @@ class TrainStateWithBatchStats(TrainState):
     batch_stats: Any
 
 
-@register_dataclass
-@dataclass(frozen=True, kw_only=True)
-class RnnNetworkOutput:
+class RnnNetworkOutput(QNetworkOutput):
     action: jax.Array
     hidden: list[tuple[jax.Array, jax.Array]]
     q_values: jax.Array
@@ -146,14 +145,13 @@ class RNNQNetwork(nn.Module):
         self,
         obs: jax.Array,
         done: jax.Array,
-        last_action: jax.Array,
         last_network_output: RnnNetworkOutput,
         train_state: TrainStateWithBatchStats,
         train: bool = False,
     ):
         _obs = obs[np.newaxis]  # (1 (dummy time), num_envs, obs_size)
         _done = done[np.newaxis]  # (1 (dummy time), num_envs)
-        _last_action = last_action[np.newaxis]  # (1 (dummy time), num_envs)
+        _last_action = last_network_output.action[np.newaxis]  # (1 (dummy time), num_envs)
         hs = last_network_output.hidden
         # (num_envs, hidden_size), (1, num_envs, num_actions)
         new_hs, q_vals = self.apply(

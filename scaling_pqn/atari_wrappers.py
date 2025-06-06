@@ -1,13 +1,24 @@
 import dataclasses
 from functools import partial
+from typing import TypeAlias
 
+import craftax
 import envpool
+import envpool.atari
 import gym
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from packaging import version
+from envpool.atari.registration import atari_game_list
+
+from scaling_pqn.craftax_wrappers import LogEnvState, Wrapper
+from gymnax.environments.environment import EnvParams, EnvState
+
+from scaling_pqn.utils import register_dataclass
+
+assert envpool.list_all_envs()
 
 # is_legacy_gym = version.parse(gym.__version__) < version.parse("0.26.0")
 # assert is_legacy_gym, "Current version supports only gym<=0.23.1"
@@ -90,19 +101,20 @@ def make_env(env_name: str, num_envs: int, seed: int, **env_kwargs):
     return env
 
 
-@struct.dataclass
-class LogEnvState:
+@register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)  # type: ignore
+class EnvPoolState(EnvState):
     handle: jax.Array
     lives: jax.Array
-    episode_returns: jax.Array
-    episode_lengths: jax.Array
-    returned_episode_returns: jax.Array
-    returned_episode_lengths: jax.Array
 
 
-class JaxLogEnvPoolWrapper(gym.Wrapper):
+AtariGymEnvPool: TypeAlias = envpool.atari.AtariGymEnvPool
+
+
+class JaxLogEnvPoolWrapper(Wrapper):
     def __init__(self, env, reset_info=True):
         super().__init__(env)
+        self.env: AtariGymEnvPool = env
         self.num_envs = getattr(env, "num_envs", 1)
         self.env_name = env.name
         self.env_random_score, self.env_human_score = ATARI_SCORES[self.env_name]
@@ -120,49 +132,77 @@ class JaxLogEnvPoolWrapper(gym.Wrapper):
         self.recv_f = recv
         self.step_f = step
 
-    def reset(self, **kwargs):
-        observations = super().reset(**kwargs)
+    def observation_space(self, params: EnvParams | None = None):
+        return gym_space_to_gymnax_space(self.env.observation_space)
 
+    def action_space(self, params: EnvParams | None = None):
+        return gym_space_to_gymnax_space(self.env.action_space)
+
+    @property
+    def default_params(self):
+        return EnvParams(max_steps_in_episode=10000)  # FIXME: fix this.
+
+    @partial(jax.jit, static_argnums=(0, 2))
+    def reset(self, rng: jax.Array, params: EnvParams | None = None):
+        observations, infos = self.env.reset()
+        lives = infos["lives"]
+
+        env_state = EnvPoolState(
+            handle=jnp.array(self.init_handle),
+            lives=lives,
+            time=infos["elapsed_step"],
+        )
         env_state = LogEnvState(
-            jnp.array(self.init_handle),
-            jnp.zeros(self.num_envs, dtype=jnp.float32),
-            jnp.zeros(self.num_envs, dtype=jnp.float32),
-            jnp.zeros(self.num_envs, dtype=jnp.float32),
-            jnp.zeros(self.num_envs, dtype=jnp.float32),
-            jnp.zeros(self.num_envs, dtype=jnp.float32),
+            env_state=env_state,
+            time=env_state.time,
+            episode_returns=jnp.zeros(self.num_envs, dtype=jnp.float32),
+            episode_lengths=jnp.zeros(self.num_envs, dtype=jnp.float32),
+            returned_episode_returns=jnp.zeros(self.num_envs, dtype=jnp.float32),
+            returned_episode_lengths=jnp.zeros(self.num_envs, dtype=jnp.float32),
+            timestep=env_state.time,
         )
         return observations, env_state
 
     @partial(jax.jit, static_argnums=(0,))
-    def step(self, state: LogEnvState, action: jax.Array):
-        new_handle, (observations, rewards, dones, infos) = self.step_f(state.handle, action)
-
+    def step(
+        self,
+        rng: jax.Array,
+        state: LogEnvState[EnvPoolState],
+        action: jax.Array,
+        env_params: EnvParams,
+    ) -> tuple[jax.Array, LogEnvState[EnvPoolState], jax.Array, jax.Array, dict]:
+        # for gym < 0.26
+        # handle1, (new_states, rew, done, info) = self.step_f(state.env_state.handle, action)
+        # for gym >= 0.26
+        # handle1, (new_states, rew, term, trunc, info) = self.step_f(state.env_state.handle, action)
+        new_handle, (observations, rewards, terminated, truncated, infos) = self.step_f(
+            state.env_state.handle, action
+        )
+        done = terminated | truncated
         new_episode_return = state.episode_returns + infos["reward"]
         new_episode_length = state.episode_lengths + 1
         state = dataclasses.replace(
             state,
-            handle=new_handle,
-            episode_returns=(new_episode_return)
-            * (1 - infos["terminated"])
-            * (1 - infos["TimeLimit.truncated"]),
-            episode_lengths=(new_episode_length)
-            * (1 - infos["terminated"])
-            * (1 - infos["TimeLimit.truncated"]),
+            # update lives if the env has lives?
+            env_state=dataclasses.replace(state.env_state, handle=new_handle),
+            episode_returns=(new_episode_return) * (1 - terminated) * (1 - truncated),
+            # * (1 - infos["terminated"])
+            # * (1 - infos["TimeLimit.truncated"]),
+            episode_lengths=(new_episode_length) * (1 - terminated) * (1 - truncated),
             returned_episode_returns=jnp.where(
-                infos["terminated"] + infos["TimeLimit.truncated"],
+                terminated | truncated,
                 new_episode_return,
                 state.returned_episode_returns,
             ),
             returned_episode_lengths=jnp.where(
-                infos["terminated"] + infos["TimeLimit.truncated"],
+                terminated | truncated,
                 new_episode_length,
                 state.returned_episode_lengths,
             ),
         )
 
         if self.reset_info:
-            elapsed_steps = infos["elapsed_step"]
-            terminated = infos["terminated"] + infos["TimeLimit.truncated"]
+            # terminated = infos["terminated"] + infos["TimeLimit.truncated"]
             infos = {}
 
         def normalize_score(x):
@@ -173,14 +213,45 @@ class JaxLogEnvPoolWrapper(gym.Wrapper):
             state.returned_episode_returns
         )
         infos["returned_episode_lengths"] = state.returned_episode_lengths
-        if self.reset_info:
-            infos["elapsed_step"] = elapsed_steps
-            infos["returned_episode"] = terminated
+
+        infos["returned_episode"] = done
 
         return (
             observations,
             state,
             rewards,
-            dones,
+            terminated | truncated,
             infos,
         )
+
+
+import gymnax.environments.spaces
+import gym.spaces
+
+
+def gym_space_to_gymnax_space(space: gym.Space) -> gymnax.environments.spaces.Space:
+    """Convert Gymnax space to equivalent Gym space."""
+    if isinstance(space, gym.spaces.Discrete):
+        return gymnax.environments.spaces.Discrete(space.n)
+    elif isinstance(space, gym.spaces.Box):
+        low = (
+            float(space.low)
+            if (np.isscalar(space.low) or space.low.size == 1)
+            else np.array(space.low)
+        )
+        high = (
+            float(space.high)
+            if (np.isscalar(space.high) or space.low.size == 1)
+            else np.array(space.high)
+        )
+        return gymnax.environments.spaces.Box(low, high, space.shape, space.dtype)
+    elif isinstance(space, gym.spaces.Dict):
+        return gymnax.environments.spaces.Dict(
+            {k: gym_space_to_gymnax_space(v) for k, v in space.spaces}
+        )
+    elif isinstance(space, gym.spaces.Tuple):
+        return gymnax.environments.spaces.Tuple(
+            tuple(map(gym_space_to_gymnax_space, space.spaces))
+        )
+    else:
+        raise NotImplementedError(f"Conversion of {space.__class__.__name__} not supported")

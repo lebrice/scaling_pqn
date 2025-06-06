@@ -19,12 +19,16 @@ NetworkOutput = flax.struct.PyTreeNode
 NetworkOutputT = TypeVar("NetworkOutputT")
 
 
+class QNetworkOutput(NetworkOutput):
+    q_values: jax.Array
+    action: jax.Array
+
+
 class Network(Protocol[NetworkOutputT]):
     def get_action(
         self,
         obs: jax.Array,
         done: jax.Array,
-        last_action: jax.Array,
         last_network_output: NetworkOutputT,
         train_state: TrainState,
         train: bool = False,
