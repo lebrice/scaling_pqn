@@ -2,20 +2,16 @@ import dataclasses
 from functools import partial
 from typing import TypeAlias
 
-import craftax
-import envpool
-import envpool.atari
 import gym
 import jax
 import jax.numpy as jnp
+from kiwisolver import Term
 import numpy as np
-from flax import struct
-from packaging import version
-from envpool.atari.registration import atari_game_list
-
-from scaling_pqn.craftax_wrappers import LogEnvState, Wrapper
 from gymnax.environments.environment import EnvParams, EnvState
 
+import envpool
+import envpool.atari
+from scaling_pqn.craftax_wrappers import LogEnvState, Wrapper
 from scaling_pqn.utils import register_dataclass
 
 assert envpool.list_all_envs()
@@ -120,8 +116,8 @@ class JaxLogEnvPoolWrapper(Wrapper):
         self.env_random_score, self.env_human_score = ATARI_SCORES[self.env_name]
         # get if the env has lives
         self.has_lives = False
-        env.reset()
-        info = env.step(np.zeros(self.num_envs, dtype=int))[-1]
+        _reset_states, info = env.reset()
+        # info = env.step(np.zeros(self.num_envs, dtype=int))[-1]
         if info["lives"].sum() > 0:
             self.has_lives = True
             print("env has lives")
@@ -144,17 +140,20 @@ class JaxLogEnvPoolWrapper(Wrapper):
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, rng: jax.Array, params: EnvParams | None = None):
-        observations, infos = self.env.reset()
+        # observations, infos = self.env.reset()
+        new_handle, state = self.recv_f(self.init_handle)
+        observations, rewards, terminated, truncated, infos = state
         lives = infos["lives"]
+        print(jax.tree.map(jax.typeof, state))
 
         env_state = EnvPoolState(
-            handle=jnp.array(self.init_handle),
+            handle=jnp.array(new_handle),
             lives=lives,
             time=infos["elapsed_step"],
         )
         env_state = LogEnvState(
-            env_state=env_state,
             time=env_state.time,
+            env_state=env_state,
             episode_returns=jnp.zeros(self.num_envs, dtype=jnp.float32),
             episode_lengths=jnp.zeros(self.num_envs, dtype=jnp.float32),
             returned_episode_returns=jnp.zeros(self.num_envs, dtype=jnp.float32),
@@ -179,31 +178,32 @@ class JaxLogEnvPoolWrapper(Wrapper):
             state.env_state.handle, action
         )
         done = terminated | truncated
+        # TODO: What's the difference between `rewards` and `infos["reward"]`?
         new_episode_return = state.episode_returns + infos["reward"]
         new_episode_length = state.episode_lengths + 1
         state = dataclasses.replace(
             state,
             # update lives if the env has lives?
             env_state=dataclasses.replace(state.env_state, handle=new_handle),
-            episode_returns=(new_episode_return) * (1 - terminated) * (1 - truncated),
+            episode_returns=(new_episode_return) * ~done,
             # * (1 - infos["terminated"])
             # * (1 - infos["TimeLimit.truncated"]),
-            episode_lengths=(new_episode_length) * (1 - terminated) * (1 - truncated),
+            episode_lengths=(new_episode_length) * ~done,
             returned_episode_returns=jnp.where(
-                terminated | truncated,
+                done,
                 new_episode_return,
                 state.returned_episode_returns,
             ),
             returned_episode_lengths=jnp.where(
-                terminated | truncated,
+                done,
                 new_episode_length,
                 state.returned_episode_lengths,
             ),
         )
 
-        if self.reset_info:
-            # terminated = infos["terminated"] + infos["TimeLimit.truncated"]
-            infos = {}
+        # if self.reset_info:
+        #     # terminated = infos["terminated"] + infos["TimeLimit.truncated"]
+        #     infos = {}
 
         def normalize_score(x):
             return (x - self.env_random_score) / (self.env_human_score - self.env_random_score)
@@ -225,8 +225,8 @@ class JaxLogEnvPoolWrapper(Wrapper):
         )
 
 
-import gymnax.environments.spaces
 import gym.spaces
+import gymnax.environments.spaces
 
 
 def gym_space_to_gymnax_space(space: gym.Space) -> gymnax.environments.spaces.Space:

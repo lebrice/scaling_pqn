@@ -1,10 +1,24 @@
+# @package _global_
 # env specific, see https://envpool.readthedocs.io/en/latest/env/atari.html
-_target_: scaling_pqn.atari_wrappers.make_env
-num_envs: ${algo.num_envs}
-seed: ${seed}
-env_name: "Pong-v5"
-episodic_life: True # lost life -> done, increases sample efficiency, may hurt in some games
-reward_clip: True # reward into -1, 1
-repeat_action_probability: 0. # sticky actions
-frame_skip: 4
-noop_max: 30
+env:
+  _target_: scaling_pqn.atari_wrappers.make_env
+  num_envs: ${algo.num_envs}
+  seed: ${seed}
+  env_name: "Pong-v5"
+  episodic_life: True # lost life -> done, increases sample efficiency, may hurt in some games
+  reward_clip: True # reward into -1, 1
+  repeat_action_probability: 0. # sticky actions
+  frame_skip: 4
+  noop_max: 30
+env_params: null
+test_env:
+  _target_: scaling_pqn.atari_wrappers.make_env
+  num_envs: ${algo.test_num_envs}
+  seed: ${seed}
+  env_name: "Pong-v5"
+  episodic_life: True # lost life -> done, increases sample efficiency, may hurt in some games
+  reward_clip: True # reward into -1, 1
+  repeat_action_probability: 0. # sticky actions
+  frame_skip: 4
+  noop_max: 30
+test_env_params: null

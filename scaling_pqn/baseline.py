@@ -119,9 +119,9 @@ class ExplorationState:
     def init(
         cls,
         env_key: chex.PRNGKey,
-        env: Static[BatchEnvWrapper],
+        env: Static[BatchEnvWrapper | JaxLogEnvPoolWrapper],
         env_params: Static[EnvParams],
-        network: Static[RNNQNetwork],
+        network: Static[RNNQNetwork | CnnQNetwork],
         # num_envs: Static[int],
     ):
         assert env.num_envs
@@ -288,17 +288,24 @@ class Baseline:
         assert isinstance(config, AlgoConfig)
 
         # num_updates_decay = int(total_timesteps_decay) // (config.num_envs * config.num_steps)
-        train_env = cls.wrap_env(env=env, env_params=env_params, train=True, config=config)
-        train_env_params = env_params  # those don't change.
+        train_env, train_env_params = cls.wrap_env(
+            env=env, env_params=env_params, train=True, config=config
+        )
+        # train_env_params = env_params  # those don't change.
+
+        wrapped_test_env, wrapped_test_env_params = cls.wrap_env(
+            env=env, env_params=env_params, train=False, config=config
+        )
+        # test_env_params = env_params  # those don't change.
 
         # NOTE: To add or change the wrappers, override this method:
-        train_env, train_env_params, wrapped_test_env, wrapped_test_env_params = cls.wrap_envs(
-            env=env,
-            env_params=env_params,
-            base_test_env=test_env,
-            base_test_env_params=test_env_params,
-            config=config,
-        )
+        # train_env, train_env_params, wrapped_test_env, wrapped_test_env_params = cls.wrap_envs(
+        #     env=env,
+        #     env_params=env_params,
+        #     test_env=test_env,
+        #     test_env_params=test_env_params,
+        #     config=config,
+        # )
         network = cls.make_network(env=env, env_params=env_params, config=config)
 
         eps_scheduler = optax.linear_schedule(
@@ -334,6 +341,7 @@ class Baseline:
             lr=lr,
         )
 
+    # todo: remove (unused).
     def adapt_for_data_parallelism(self, data_parallel_devices: int) -> Self:
         """Adapt the algo for data-parallellism.
 
@@ -349,8 +357,8 @@ class Baseline:
         train_env, train_env_params, test_env, test_env_params = self.wrap_envs(
             env=self.env,
             env_params=self.env_params,
-            base_test_env=self.base_test_env,
-            base_test_env_params=self.base_test_env_params,
+            test_env=self.base_test_env,
+            test_env_params=self.base_test_env_params,
             config=new_config,
         )
         return dataclasses.replace(
@@ -368,26 +376,27 @@ class Baseline:
         *,
         env: Environment[EnvState, TEnvParams],
         env_params: TEnvParams,
-        base_test_env: Environment[EnvState, TEnvParams] | None = None,
-        base_test_env_params: TEnvParams | None = None,
+        test_env: Environment[EnvState, TEnvParams] | None = None,
+        test_env_params: TEnvParams | None = None,
         config: AlgoConfig,
     ):
-        if base_test_env is None:
-            base_test_env = env
-        if base_test_env_params is None:
-            base_test_env_params = env_params
+        if test_env is None:
+            test_env = env
+        if test_env_params is None:
+            test_env_params = env_params
 
         if isinstance(env, JaxLogEnvPoolWrapper):
+            assert isinstance(test_env, JaxLogEnvPoolWrapper)
             train_env = env
             train_env_params = env_params
-            test_env = LogWrapper(base_test_env)
-            test_env_params = base_test_env_params
+            test_env = test_env
+            test_env_params = test_env_params
             return train_env, train_env_params, test_env, test_env_params
 
         train_env = LogWrapper(env)
         train_env_params = env_params
-        test_env = LogWrapper(base_test_env)
-        test_env_params = base_test_env_params
+        test_env = LogWrapper(test_env)
+        test_env_params = test_env_params
 
         if config.use_optimistic_resets:
             train_env = OptimisticResetVecEnvWrapper(
@@ -418,6 +427,9 @@ class Baseline:
         train: bool,
         config: AlgoConfig,
     ) -> tuple[BatchEnvWrapper[LogEnvState[TEnvState], TEnvParams], TEnvParams]:
+        if isinstance(env, JaxLogEnvPoolWrapper):
+            return env, env_params
+
         logenv = LogWrapper(env)
         num_envs = config.num_envs if train else config.test_num_envs
         if config.use_optimistic_resets:
@@ -655,7 +667,10 @@ class Baseline:
             infos,
         )
         # if get_mesh_axis_size("batch"):
-        done_infos = jax.lax.pmean(done_infos, axis_name="batch")
+        from jax._src.core import get_axis_env
+
+        if get_axis_env().axis_exists("batch"):
+            done_infos = jax.lax.pmean(done_infos, axis_name="batch")
         return done_infos
 
     # todo: understand why this is a different function (does basically the same as step_env but with epsilon=0, no?)

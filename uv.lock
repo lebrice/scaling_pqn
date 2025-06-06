@@ -219,6 +219,20 @@ wheels = [
 ]
 
 [[package]]
+name = "dm-env"
+version = "1.6"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "absl-py" },
+    { name = "dm-tree" },
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/62/c9/93e8d6239d5806508a2ee4b370e67c6069943ca149f59f533923737a99b7/dm-env-1.6.tar.gz", hash = "sha256:a436eb1c654c39e0c986a516cee218bea7140b510fceff63f97eb4fcff3d93de", size = 20187 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/08/7e/36d548040e61337bf9182637a589c44da407a47a923ee88aec7f0e89867c/dm_env-1.6-py3-none-any.whl", hash = "sha256:0eabb6759dd453b625e041032f7ae0c1e87d4eb61b6a96b9ca586483837abf29", size = 26339 },
+]
+
+[[package]]
 name = "dm-tree"
 version = "0.1.9"
 source = { registry = "https://pypi.org/simple" }
@@ -1581,6 +1595,7 @@ source = { editable = "." }
 dependencies = [
     { name = "chex" },
     { name = "craftax" },
+    { name = "dm-env" },
     { name = "einops" },
     { name = "envpool" },
     { name = "flax" },
@@ -1614,6 +1629,7 @@ dev = [
 requires-dist = [
     { name = "chex", specifier = ">=0.1.86" },
     { name = "craftax", specifier = ">=1.4.5" },
+    { name = "dm-env", specifier = ">=1.6" },
     { name = "einops", specifier = ">=0.8.1" },
     { name = "envpool", directory = "envpool" },
     { name = "flax", specifier = ">=0.10.4" },
