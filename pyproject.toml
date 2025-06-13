@@ -24,6 +24,15 @@ dependencies = [
     "jax[cuda12]>=0.5.3",
     "purejaxql",
     "parallel-wandb>=0.0.2",
+    "numpy>=2.2.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest-regressions>=2.5.0",
+    "pytest>=8.3.3",
+    "tensor-regression",
+    "pytest-skip-slow>=0.0.5",
 ]
 
 [project.optional-dependencies]
@@ -37,10 +46,12 @@ tensor-regression = { git = "https://www.github.com/lebrice/tensor_regression" }
 gymnax = { git = "https://www.github.com/lebrice/gymnax", rev = "fix-classic-control-rendering" }
 
 [tool.uv]
+python-preference = "system"
+
 ## From https://docs.astral.sh/uv/reference/settings/#index-strategy:
 ## "Only use results from the first index that returns a match for a given package name."
 ## In other words: only get the package from PyPI if there isn't a version of it in the DRAC wheelhouse.
-index-strategy = "first-index"
+# index-strategy = "first-index"
 
 ## "Search for every package name across all indexes, exhausting the versions from the first index before
 ##  moving on to the next"
@@ -50,7 +61,7 @@ index-strategy = "first-index"
 ## "Search for every package name across all indexes, preferring the "best" version found.
 ##  If a package version is in multiple indexes, only look at the entry for the first index."
 ## In other words: Consider all versions of the package DRAC + PyPI, and use the version that best matches the requested version.
-# index-strategy = "unsafe-best-match"
+index-strategy = "unsafe-best-match"
 
 [[tool.uv.index]]
 name = "drac-gentoo2023-x86-64-v3"
@@ -74,13 +85,6 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["scaling_pqn", "shardlib"]
 
-[dependency-groups]
-dev = [
-    "pytest-regressions>=2.5.0",
-    "pytest>=8.3.3",
-    "tensor-regression",
-    "pytest-skip-slow>=0.0.5",
-]
 
 [tool.ruff]
 line-length = 99
