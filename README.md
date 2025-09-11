@@ -1,4 +1,4 @@
-# Scaling Parallel Q-Learning
+# Scaling Parallel Q-Learning (WIP)
 
 This repo is meant as a starting point for RL research based off of the PQN algo from the "Simplifying Deep Temporal Difference Learning" paper.
 
