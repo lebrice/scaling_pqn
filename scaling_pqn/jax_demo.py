@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from gymnax.environments.environment import Environment, EnvState, TEnvParams, TEnvState
 from jax.experimental.shard_map import shard_map
 from jax.sharding import AxisType, PartitionSpec
+from parallel_wandb import wandb_init
 
 from scaling_pqn.baseline import (
     Baseline,
@@ -20,7 +21,6 @@ from scaling_pqn.baseline import (
 )
 from scaling_pqn.config import Config
 from scaling_pqn.utils import vmap_positionals
-from scaling_pqn.wandb_logging import wandb_init
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,6 @@ def single_run(algo: Baseline, config: Config, config_dict: dict):
         config=config_dict | {"seed": config.seed, "test_seed": test_seed},
         mode=config.wandb_mode,
     )
-    from scaling_pqn.main import main_loop
 
     # todo: Add checkpointing and resuming from a checkpoint.
     results = main_loop(

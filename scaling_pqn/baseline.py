@@ -647,8 +647,8 @@ class Baseline:
             lambda x: jnp.mean(x, where=infos["returned_episode"]),
             infos,
         )
-        # if get_mesh_axis_size("batch"):
-        done_infos = jax.lax.pmean(done_infos, axis_name="batch")
+        if get_mesh_axis_size("batch"):
+            done_infos = jax.lax.pmean(done_infos, axis_name="batch")
         return done_infos
 
     # todo: understand why this is a different function (does basically the same as step_env but with epsilon=0, no?)
@@ -836,8 +836,8 @@ class Baseline:
             infos,
         )
         train_metrics.update(done_infos)
-        # if get_mesh_axis_size("batch"):
-        train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
+        if get_mesh_axis_size("batch"):
+            train_metrics = jax.lax.pmean(train_metrics, axis_name="batch")
         # TODO: Re-add this outside `update_step` (in a sharded, smart way).
         # if config.test_during_training:
         #     rng, _rng = jax.random.split(rng)
@@ -984,8 +984,8 @@ class Baseline:
         chosen_action_qvals = chosen_action_qvals[:-1].reshape(-1)  # (num_steps-1*batch_size,)
 
         loss = 0.5 * jnp.square(chosen_action_qvals - target).mean()
-        # if get_mesh_axis_size("batch"):
-        loss = jax.lax.pmean(loss, axis_name="batch")
+        if get_mesh_axis_size("batch"):
+            loss = jax.lax.pmean(loss, axis_name="batch")
         # todo: probably not necessary (already passing the `axis_name="batch"` to the BatchNorm layers)
         # updates = jax.lax.pmean(updates, axis_name="batch")
 

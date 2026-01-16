@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import datetime
 import functools
 import logging
 import math
@@ -43,6 +44,7 @@ from scaling_pqn.baseline import (
 )
 from scaling_pqn.config import Config
 from scaling_pqn.craftax_wrappers import LogEnvState
+from scaling_pqn.jax_demo import single_run
 from scaling_pqn.slurm_env import SlurmDistributedEnv
 from scaling_pqn.utils import add_prefix, first_val
 from scaling_pqn.visualizer import Visualizer
@@ -184,12 +186,48 @@ def run(config_dict: dict) -> list[Results]:
         )
 
     algo = config.instantiate_algo()
+    assert config.num_seeds == 1 and config.data_parallel_devices == 1, (
+        "Focussing on a single run for now."
+    )
+    seeds = [config.seed]
+    test_seeds = [config.seed + 123]
+    wandb_runs = parallel_wandb.wandb_init(
+        {"config": {"seed": seeds, "test_seeds": test_seeds}},
+        config=config_dict
+        | {
+            "algo": (
+                config_dict["algo"]
+                | {  # Log the effective number of environments with data-parallelism turned on.
+                    "num_envs": algo.config.num_envs * config.data_parallel_devices,
+                    "test_num_envs": algo.config.test_num_envs * config.data_parallel_devices,
+                }
+            ),
+        },
+        mode=config.wandb_mode,
+    )
 
-    # if config.num_seeds == 1:
-    #     if config.data_parallel_devices == 1:
-    #         return [single_run(algo, config, config_dict)]
-    #     return [single_data_parallel_run_shard_map(algo, config, config_dict)]
+    run_fn = functools.partial(
+        main_loop_jittable,
+        # rng=rngs,
+        # test_rng=test_rngs,
+        # env_rngs=env_rngs,
+        wandb_run=tuple(wandb_runs),
+        algo=algo,
+        config=config,
+        # mesh=mesh,
+    )
+    run_fn = jax.jit(run_fn)
+    rngs = jax.random.key(config.seed)
+    test_rngs = jax.random.key(config.seed + 123)
+    env_rngs = jax.random.key(123)
+    results = run_fn(rngs, test_rngs, env_rngs, jnp.arange(config.num_seeds))
+    return results
 
+    if config.num_seeds == 1:
+        if config.data_parallel_devices == 1:
+            return [single_run(algo, config, config_dict)]
+
+        # return [single_data_parallel_run_shard_map(algo, config, config_dict)]
     # # Multiple seeds to run.
     # if config.data_parallel_devices == 1:
     #     if jax.device_count() == 1:
@@ -336,10 +374,12 @@ def main_loop_jittable(
     algo: Baseline,
     config: Config,
     wandb_run: Run | NestedSequence[Run],
-    mesh: jax.sharding.Mesh,
+    # mesh: jax.sharding.Mesh,
 ) -> Results:
     # todo: Add a log_dir argument, or use the wandb_run.dir ?
-    base_log_dir = Path(f"logs/{os.environ['SLURM_JOB_ID']}")
+    base_log_dir = Path(
+        f"logs/{os.environ.get('SLURM_JOB_ID', datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))}"
+    )
 
     def get_log_dir(grid_pos: tuple[int, ...]) -> Path:
         # Also works fine with empty grid_pos: gives the base log dir.
@@ -348,7 +388,7 @@ def main_loop_jittable(
 
     runner_state = time_fn(algo.initial_state)(rng, env_rngs)
     assert isinstance(runner_state, RunnerState)
-    logger.info(
+    logger.debug(
         "Initial runner state: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, runner_state))
     )
 
@@ -386,7 +426,7 @@ def main_loop_jittable(
 
     test_metrics = algo.get_test_metrics(runner_state.train_state, test_rng)
     test_metrics = add_prefix("test/", test_metrics)
-    logger.info(
+    logger.debug(
         "test metrics shape: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, test_metrics))
     )
 
@@ -459,9 +499,9 @@ def main_loop_jittable(
             runner_state.train_state.timesteps,
         )
 
-        # jax.debug.print(
-        #     "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
-        # )
+        jax.debug.print(
+            "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
+        )
 
         update_pbar()
 
