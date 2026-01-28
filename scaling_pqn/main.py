@@ -185,9 +185,9 @@ def run(config_dict: dict) -> list[Results]:
             f"num_seeds={config.num_seeds} needs to be divisible by {n_groups}."
         )
 
-    algo = config.instantiate_algo()
+    algo: Baseline = config.instantiate_algo()
     assert config.num_seeds == 1 and config.data_parallel_devices == 1, (
-        "Focussing on a single run for now."
+        "Focusing on a single run for now."
     )
     seeds = [config.seed]
     test_seeds = [config.seed + 123]
@@ -220,7 +220,10 @@ def run(config_dict: dict) -> list[Results]:
     rngs = jax.random.key(config.seed)
     test_rngs = jax.random.key(config.seed + 123)
     env_rngs = jax.random.key(123)
-    results = run_fn(rngs, test_rngs, env_rngs, jnp.arange(config.num_seeds))
+
+    runner_state = time_fn(jax.jit(algo.initial_state))(rngs, env_rngs)
+
+    results = run_fn(runner_state, test_rngs, env_rngs, jnp.arange(config.num_seeds))
     return results
 
     if config.num_seeds == 1:
@@ -335,8 +338,9 @@ def run_multiple_seeds_in_grid_shard_map(
         wandb_run=tuple(wandb_runs),
         algo=algo,
         config=config,
-        mesh=mesh,
+        # mesh=mesh,
     )
+
     run_fn = jax.vmap(run_fn, in_axes=(None, None, 0, None), axis_name="batch")
     run_fn = jax.vmap(run_fn, in_axes=(0, 0, None, 0), axis_name="seed")
 
@@ -367,8 +371,7 @@ def run_multiple_seeds_in_grid_shard_map(
 
 
 def main_loop_jittable(
-    rng: jax.Array,
-    env_rngs: jax.Array,
+    runner_state: RunnerState,
     test_rng: jax.Array,
     run_index: jax.Array,
     algo: Baseline,
@@ -386,8 +389,6 @@ def main_loop_jittable(
         suffix = "_".join(map(str, grid_pos))
         return base_log_dir / suffix
 
-    runner_state = time_fn(algo.initial_state)(rng, env_rngs)
-    assert isinstance(runner_state, RunnerState)
     logger.debug(
         "Initial runner state: %s", rich.pretty.pretty_repr(jax.tree.map(jax.typeof, runner_state))
     )
@@ -472,41 +473,6 @@ def main_loop_jittable(
         )
         return test_metrics
 
-    def iteration(
-        runner_state_and_test_metrics: tuple[RunnerState, dict[str, jax.Array]],
-        iteration: jax.Array,
-        run_index: jax.Array | None = None,
-    ):
-        runner_state, previous_test_metrics = runner_state_and_test_metrics
-        runner_state, train_metrics = algo.update_step(runner_state, iteration)
-
-        # Evaluate and log new test metrics, or keep old ones.
-        test_metrics = jax.lax.cond(
-            iteration % test_interval == 0,
-            _evaluate,
-            lambda _train_state, prev_metrics: prev_metrics,
-            runner_state.train_state,
-            previous_test_metrics,
-        )
-
-        jax.lax.cond(
-            iteration % log_interval == 0,
-            lambda train_metrics, current_timestep: parallel_wandb.wandb_log(
-                wandb_run, train_metrics, step=current_timestep, run_index=run_index
-            ),
-            lambda train_metrics, _current_timestep: None,
-            train_metrics,
-            runner_state.train_state.timesteps,
-        )
-
-        jax.debug.print(
-            "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
-        )
-
-        update_pbar()
-
-        return (runner_state, test_metrics), (train_metrics, test_metrics)
-
     (runner_state, final_test_metrics), (all_train_metrics, all_test_metrics) = jax.lax.scan(
         functools.partial(iteration, run_index=run_index),
         init=(runner_state, test_metrics),
@@ -520,6 +486,50 @@ def main_loop_jittable(
     return Results(
         runner_state=runner_state, test_metrics=all_test_metrics, train_metrics=all_train_metrics
     )
+
+
+def iteration(
+    runner_state_and_test_metrics: tuple[RunnerState, dict[str, jax.Array]],
+    iteration: jax.Array,
+    run_index: jax.Array | None = None,
+    *,
+    algo: Baseline,
+    config: Config,
+    wandb_run: Run | NestedSequence[Run],
+    test_interval: int,
+    _evaluate: Callable[[CustomTrainState, jax.Array], dict[str, jax.Array]],
+    log_interval: int,
+    update_pbar: Callable[[], None],
+):
+    runner_state, previous_test_metrics = runner_state_and_test_metrics
+    runner_state, train_metrics = algo.update_step(runner_state, iteration)
+
+    # Evaluate and log new test metrics, or keep old ones.
+    test_metrics = jax.lax.cond(
+        iteration % test_interval == 0,
+        _evaluate,
+        lambda _train_state, prev_metrics: prev_metrics,
+        runner_state.train_state,
+        previous_test_metrics,
+    )
+
+    jax.lax.cond(
+        iteration % log_interval == 0,
+        lambda train_metrics, current_timestep: parallel_wandb.wandb_log(
+            wandb_run, train_metrics, step=current_timestep, run_index=run_index
+        ),
+        lambda train_metrics, _current_timestep: None,
+        train_metrics,
+        runner_state.train_state.timesteps,
+    )
+
+    jax.debug.print(
+        "Test returns at iter {}: {}", iteration, test_metrics["test/returned_episode_returns"]
+    )
+
+    update_pbar()
+
+    return (runner_state, test_metrics), (train_metrics, test_metrics)
 
 
 # todo: Try to run this as a callback with vmap, just once, without getting too deep into that rabbit hole.
